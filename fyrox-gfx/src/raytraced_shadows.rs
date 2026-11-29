@@ -987,6 +987,10 @@ impl LightShadowTracer for TracedLightShadows {
         // and how far it has moved, in meters, since it was last bent.
         let mut new_bent = 0;
         let mut what_blocks: FxHashMap<u64, Option<Blocks>> = FxHashMap::default();
+        // Whether each material has finished loading, looked at once a frame: a forest's swaying
+        // plants are visited every frame, and looking each surface's texture up again cost a
+        // twelfth of the main thread.
+        let mut settled_materials: FxHashMap<u64, bool> = FxHashMap::default();
         prune(&mut self.masks);
         self.frame += 1;
         let frame = self.frame;
@@ -1124,7 +1128,7 @@ impl LightShadowTracer for TracedLightShadows {
             let scale = (0..3).map(|c| transform.fixed_view::<3, 1>(0, c).norm()).fold(0.0, f32::max);
             for (n, surface) in mesh.surfaces().iter().enumerate() {
                 let material = surface.material();
-                again |= !material_settled(material);
+                again |= !*settled_materials.entry(material.key()).or_insert_with(|| material_settled(material));
                 let masks = &mut self.masks;
                 let Some(how) = *what_blocks
                     .entry(material.key())
