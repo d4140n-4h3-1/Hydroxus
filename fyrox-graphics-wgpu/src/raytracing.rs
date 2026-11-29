@@ -561,6 +561,22 @@ impl RayTracedPoser {
         server: &WgpuGraphicsServer,
         poses: &[(&RayTracedGeometry, &RayTracedMorph, &[f32])],
     ) -> Result<(), FrameworkError> {
+        let mut encoder = server.state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("RayTracedPose"),
+        });
+        self.pose_into(server, &mut encoder, poses)?;
+        server.state.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// As [`Self::pose`], recorded into `encoder` - the frame's own, say, so that no submission of
+    /// its own costs the CPU every frame.
+    pub fn pose_into(
+        &mut self,
+        server: &WgpuGraphicsServer,
+        encoder: &mut wgpu::CommandEncoder,
+        poses: &[(&RayTracedGeometry, &RayTracedMorph, &[f32])],
+    ) -> Result<(), FrameworkError> {
         let poses: Vec<_> = poses
             .iter()
             .filter(|(geometry, morph, _)| geometry.updatable && geometry.vertex_count == morph.vertex_count)
@@ -587,9 +603,6 @@ impl RayTracedPoser {
         }
         queue.write_buffer(&self.jobs, 0, &jobs);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("RayTracedPose"),
-        });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("RayTracedPose"),
@@ -628,7 +641,6 @@ impl RayTracedPoser {
         }
         let entries: Vec<wgpu::BlasBuildEntry> = poses.iter().map(|(geometry, _, _)| geometry.build_entry()).collect();
         encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
-        queue.submit([encoder.finish()]);
         Ok(())
     }
 
@@ -1195,6 +1207,21 @@ impl WgpuGraphicsServer {
         still: Option<&[RayTracedInstance]>,
         moving: &[RayTracedInstance],
     ) -> Result<(), FrameworkError> {
+        let mut encoder = self.state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("BuildRayTracedScene") });
+        self.update_ray_traced_scene_split_into(&mut encoder, scene, still, moving)?;
+        self.state.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// As [`Self::update_ray_traced_scene_split`], recorded into `encoder` - the frame's own, say,
+    /// so that no submission of its own costs the CPU every frame.
+    pub fn update_ray_traced_scene_split_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &mut RayTracedScene,
+        still: Option<&[RayTracedInstance]>,
+        moving: &[RayTracedInstance],
+    ) -> Result<(), FrameworkError> {
         let device = &self.state.device;
         // Each cutout placed gets a record for the shaders, in the order they first come - one
         // for all the geometry sharing its corners and mask (see [`Cutout::key`]): the still
@@ -1212,7 +1239,6 @@ impl WgpuGraphicsServer {
                 None => lets_through_bits(instance.lets_through),
             }
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("BuildRayTracedScene") });
         if let Some(instances) = still {
             // Every slot there is room for is gone through each time the scene is built, used
             // or not, so room for many more than are placed is given back.
@@ -1288,7 +1314,6 @@ impl WgpuGraphicsServer {
         }
         scene.triangle_count = scene.still_triangles + moving.iter().map(|instance| instance.geometry.triangle_count).sum::<u32>();
         encoder.build_acceleration_structures(std::iter::empty(), [&scene.moving]);
-        self.state.queue.submit([encoder.finish()]);
         Ok(())
     }
 

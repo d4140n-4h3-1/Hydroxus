@@ -1569,7 +1569,11 @@ impl LightShadowTracer for TracedLightShadows {
                 bends.push((geometry, morph, weights.as_slice()));
             }
         }
-        poser.pose(server, &bends)?;
+        // Recorded with the scene placed below and sent to the GPU together, straight away - not
+        // with the frame's own commands, where the refits held up the frame's passes behind them
+        // (the GPU's frame twice as long), but in one submission, not two.
+        let mut encoder = server.state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("TracedShadowsScene") });
+        poser.pose_into(server, &mut encoder, &bends)?;
         let bent_any = !bends.is_empty();
         for (shape, _, weights, _) in bend_jobs {
             // Bent: no longer wanted, until its weights change again; and bent by these.
@@ -1618,6 +1622,7 @@ impl LightShadowTracer for TracedLightShadows {
         // again.
         self.placed = std::mem::replace(&mut self.was_placed, placed);
         if unchanged {
+            server.state.queue.submit([encoder.finish()]);
             if self.tracer.is_none() {
                 self.tracer = server.create_shadow_tracer();
             }
@@ -1669,8 +1674,12 @@ impl LightShadowTracer for TracedLightShadows {
         let still_changed = shared.is_none() || !fixed_same || still_key != self.still_key;
         self.still_key = still_key;
         match shared.as_mut() {
-            Some(traced) => server.update_ray_traced_scene_split(traced, still_changed.then_some(still.as_slice()), &moving)?,
+            Some(traced) => {
+                server.update_ray_traced_scene_split_into(&mut encoder, traced, still_changed.then_some(still.as_slice()), &moving)?;
+                server.state.queue.submit([encoder.finish()]);
+            }
             None => {
+                server.state.queue.submit([encoder.finish()]);
                 *shared = server.build_ray_traced_instances(&still)?;
                 if let Some(traced) = shared.as_mut() {
                     server.update_ray_traced_scene_split(traced, None, &moving)?;
