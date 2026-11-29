@@ -85,6 +85,7 @@ use fyrox::{
     scene::{
         camera::Camera,
         graph::{Graph, NodeChange},
+        light::directional::DirectionalLight,
         mesh::{
             surface::Surface,
             buffer::{VertexAttributeUsage, VertexReadTrait},
@@ -97,8 +98,8 @@ use fyrox::{
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use fyrox_graphics_wgpu::{
     raytracing::{
-        CutoutCorners, CutoutMask, RayTracedGeometry, RayTracedInstance, RayTracedMorph, RayTracedPoser, RayTracedScene, ShadowRayLight,
-        ShadowRayParameters, ShadowTracer,
+        BakedLookup, CutoutCorners, CutoutMask, RayTracedGeometry, RayTracedInstance, RayTracedMorph, RayTracedPoser, RayTracedScene,
+        ShadowRayLight, ShadowRayParameters, ShadowTracer, SunBake,
     },
     server::WgpuGraphicsServer,
 };
@@ -428,6 +429,76 @@ pub const BEND_SHOWS: f32 = 0.02;
 /// plants a patch at a time, and building them all at once stalled a frame for tens of
 /// milliseconds. One waiting its turn casts the shadow of its mesh unbent meanwhile.
 pub const BEND_NEW_PER_FRAME: usize = 16;
+
+/// The sun's shadows baked, for a game whose sun crosses the sky the same way day after day:
+/// most of the scene stands still, and tracing every pixel's shadow afresh every frame - and
+/// keeping a forest's swaying copies up to date for it - costs the most of anything in a frame.
+///
+/// The game gives the light's directions over the day ([`SunPath`]); for each, a depth map of the
+/// scene along it is traced over the box from `min` to `max`, `resolution` texels each way, and a
+/// pixel further than `near` meters from the eye is shadowed from the two maps nearest the light's
+/// direction of the moment, blended - no rays. Nearer, where plants sway and the eye sees
+/// detail, it is traced as before, and only there are swaying plants' shadows bent; over `band`
+/// meters past `near` the two are blended. Lamps are always traced.
+///
+/// The maps are baked over frames, to a little GPU time a frame, those nearest the light's
+/// direction first; until both a light needs are baked, it is traced. When the scene changes -
+/// plants streamed in round a walker, leaves that turn and fall cut out of their crowns' textures
+/// - they are baked again, each used as it was until then; a new path bakes them afresh.
+/// `fyrox_graphics_wgpu::raytracing::SunBake` does the GPU's part.
+#[derive(Debug, Clone)]
+pub struct BakedSun {
+    /// The box of the world baked, its lowest corner and its highest.
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Texels across and down each map: each takes two bytes a texel of the GPU's memory.
+    pub resolution: u32,
+    /// Within this many meters of the eye, shadows are traced.
+    pub near: f32,
+    /// Over this many meters past `near`, traced shadows give way to the maps.
+    pub band: f32,
+    /// The light's directions over the day, as the game sets them.
+    pub path: SunPath,
+}
+
+/// The directions the light comes from over the day, each towards it, for [`BakedSun`]: the
+/// game sets them, for its day, when the day changes; and its sun (or moon) is then shadowed from
+/// the maps of the two nearest the direction it shines from.
+#[derive(Debug, Clone, Default)]
+pub struct SunPath(Rc<RefCell<(Vec<[f32; 3]>, u64)>>);
+
+impl PartialEq for SunPath {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl SunPath {
+    /// The light's directions over the day, each towards it: baked again when they differ from
+    /// the last.
+    pub fn set(&self, directions: Vec<[f32; 3]>) {
+        let mut path = self.0.borrow_mut();
+        if path.0 != directions {
+            path.0 = directions;
+            path.1 += 1;
+        }
+    }
+
+    /// The directions, and how many times they have been set.
+    fn get(&self) -> (Vec<[f32; 3]>, u64) {
+        let path = self.0.borrow();
+        (path.0.clone(), path.1)
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.borrow().1
+    }
+}
+
+/// About how long baking the sun's maps may take on the GPU a frame, in milliseconds, once the
+/// two the light needs are baked; and while they are not, and its shadows are traced meanwhile.
+const BAKE_MS: f32 = 1.0;
+const BAKE_CATCH_UP_MS: f32 = 6.0;
 
 /// How far, in meters, a bent mesh's vertices may have moved since its shadow's geometry was
 /// last bent before it is bent again: less than a soft shadow shows.
@@ -765,6 +836,16 @@ pub(crate) type SharedScene = Rc<RefCell<Option<RayTracedScene>>>;
 /// Makes the renderer's shadows by tracing rays. [`crate::GraphicsEffects`] installs it.
 pub struct TracedLightShadows {
     settings: RayTracedShadows,
+    /// The sun's shadows baked, if wanted, and the maps once made: see [`BakedSun`].
+    baked: Option<BakedSun>,
+    bake: Option<SunBake>,
+    /// The path the maps were last given ([`SunPath`]'s count), how many texels a frame they are
+    /// baked at, and whether any were baked last frame (to steer that by).
+    bake_path: u64,
+    bake_texels: u64,
+    baked_last: bool,
+    /// The scene's sun, once found.
+    sun: Handle<Node>,
     /// Whether the frames are averaged after (temporal anti-aliasing), so the rays can turn over
     /// the light from frame to frame.
     turn_over_frames: bool,
@@ -843,8 +924,8 @@ struct Contrib {
 
 /// How many of a bending mesh's surfaces show their bend from `distance` meters, given each one's
 /// sway times its scale: as `prepare` decides it.
-fn bend_class(reaches: &[f32], distance: f32) -> usize {
-    if distance >= BEND_REACH {
+fn bend_class(reaches: &[f32], distance: f32, bend_reach: f32) -> usize {
+    if distance >= bend_reach {
         return 0;
     }
     reaches.iter().filter(|&&reach| reach >= distance * BEND_SHOWS).count()
@@ -885,9 +966,16 @@ impl TracedLightShadows {
         switch: crate::Switch,
         half_resolution: crate::Switch,
         turn_over_frames: bool,
+        baked: Option<BakedSun>,
     ) -> Self {
         Self {
             settings,
+            bake_path: baked.as_ref().map_or(0, |b| b.path.generation().wrapping_sub(1)),
+            baked,
+            bake: None,
+            bake_texels: 1 << 18,
+            baked_last: false,
+            sun: Handle::NONE,
             turn_over_frames,
             tracer: None,
             scene,
@@ -916,6 +1004,76 @@ impl TracedLightShadows {
             sweep: 0,
             unsupported_reported: false,
         }
+    }
+
+    /// Where the scene's sun (or moon) shines from: its first directional light that is on.
+    fn toward_sun(&mut self, graph: &Graph) -> Option<[f32; 3]> {
+        let on = |node: &Node| node.global_visibility() && node.is_globally_enabled() && node.cast::<DirectionalLight>().is_some();
+        if !graph.try_get_node(self.sun).is_ok_and(on) {
+            self.sun = graph.pair_iter().find(|(_, node)| on(node)).map_or(Handle::NONE, |(handle, _)| handle);
+        }
+        let toward = graph.try_get_node(self.sun).ok()?.up_vector().try_normalize(f32::EPSILON)?;
+        Some(toward.into())
+    }
+
+    /// Keeps the sun's baked maps up to date (see [`BakedSun`]): made once, baked afresh for a new
+    /// path, again where `scene_changed`, and baked a share a frame, the share steered towards
+    /// [`BAKE_MS`] of GPU time - [`BAKE_CATCH_UP_MS`] while the light's own two maps are not baked.
+    fn bake_step(&mut self, server: &WgpuGraphicsServer, graph: &Graph, scene_changed: bool) {
+        let Some(baked) = self.baked.as_ref() else {
+            return;
+        };
+        let (path, generation) = (baked.path.clone(), baked.path.generation());
+        let (min, max, resolution) = (baked.min, baked.max, baked.resolution);
+        let Some(toward) = self.toward_sun(graph) else {
+            return;
+        };
+        let shared = self.scene.borrow();
+        let Some(scene) = shared.as_ref() else {
+            return;
+        };
+        if self.bake.is_none() {
+            self.bake = SunBake::new(server, min, max, resolution);
+        }
+        let Some(bake) = self.bake.as_mut() else {
+            return;
+        };
+        if generation != self.bake_path {
+            let (directions, _) = path.get();
+            bake.set_directions(server, &directions);
+            self.bake_path = generation;
+            Log::info(format!(
+                "Baked sun: {} directions, {resolution} texels each way, {:.0} MB",
+                directions.len(),
+                bake.bytes() as f64 / 1048576.0
+            ));
+        } else if scene_changed {
+            bake.invalidate();
+        }
+        if !bake.needs_baking() {
+            self.baked_last = false;
+            return;
+        }
+        // Steered from the latest frame timed that baked anything: a frame or two behind.
+        let target = if bake.pick(toward).is_some() { BAKE_MS } else { BAKE_CATCH_UP_MS };
+        if self.baked_last {
+            if let Some(took) = server.gpu_latest("Lighting: sun bake").filter(|&ms| ms > 0.01) {
+                let factor = (target / took).sqrt().clamp(0.5, 2.0);
+                self.bake_texels = ((self.bake_texels as f32 * factor) as u64).clamp(u64::from(resolution), 1 << 24);
+            }
+        }
+        server.flush_active_pass();
+        let device = &server.state.device;
+        let mut encoder = server
+            .frame_encoder
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| device.create_command_encoder(&Default::default()));
+        server.gpu_mark_in(&mut encoder, "Lighting: shadow scene");
+        let done = bake.bake(server, &mut encoder, scene, toward, self.bake_texels);
+        server.gpu_mark_in(&mut encoder, "Lighting: sun bake");
+        *server.frame_encoder.borrow_mut() = Some(encoder);
+        self.baked_last = done > 0;
     }
 }
 
@@ -974,6 +1132,8 @@ impl LightShadowTracer for TracedLightShadows {
                 .filter(|camera| camera.is_enabled())
                 .map(|camera| camera.global_position())
         });
+        // With the sun baked, its shadows are traced only near the eye, and only there bent.
+        let bend_reach = self.baked.as_ref().map_or(BEND_REACH, |b| (b.near + b.band).min(BEND_REACH));
 
         // What each surface that casts shadows is traced with, where, and which surface it is; and
         // posed vertices.
@@ -1028,7 +1188,7 @@ impl LightShadowTracer for TracedLightShadows {
                 for contrib in self.contribs.iter().flatten() {
                     if !contrib.reaches.is_empty() {
                         let distance = camera.map_or(0.0, |camera| (contrib.position - camera).norm());
-                        if bend_class(&contrib.reaches, distance) != contrib.class {
+                        if bend_class(&contrib.reaches, distance, bend_reach) != contrib.class {
                             set.insert(contrib.handle);
                         }
                     }
@@ -1123,7 +1283,7 @@ impl LightShadowTracer for TracedLightShadows {
             let weights: Vec<f32> = mesh.blend_shapes().iter().map(|s| s.weight / 100.0).collect();
             let bending = !weights.is_empty();
             let distance = camera.map_or(0.0, |camera| (node.global_position() - camera).norm());
-            let bend_near = bending && distance < BEND_REACH;
+            let bend_near = bending && distance < bend_reach;
             // How much the mesh is scaled up, at most: its drift is in its own space.
             let scale = (0..3).map(|c| transform.fixed_view::<3, 1>(0, c).norm()).fold(0.0, f32::max);
             for (n, surface) in mesh.surfaces().iter().enumerate() {
@@ -1221,7 +1381,7 @@ impl LightShadowTracer for TracedLightShadows {
                     out.placed.push((shape, at, handle, n, how));
                 }
             }
-            out.class = bend_class(&out.reaches, distance);
+            out.class = bend_class(&out.reaches, distance, bend_reach);
             if again {
                 self.revisit.insert(handle);
             }
@@ -1436,8 +1596,11 @@ impl LightShadowTracer for TracedLightShadows {
             if self.tracer.is_none() {
                 self.tracer = server.create_shadow_tracer();
             }
+            self.bake_step(server, graph, false);
             return Ok(());
         }
+        // Moved, come, gone or cut out afresh - not merely bent - the baked maps are out of date.
+        let scene_changed = !same || !fixed_same || built > 0;
         let placed = &self.was_placed;
 
         let identity = instance_transform(&Matrix4::identity());
@@ -1480,9 +1643,11 @@ impl LightShadowTracer for TracedLightShadows {
             }
         }
 
+        drop(shared);
         if self.tracer.is_none() {
             self.tracer = server.create_shadow_tracer();
         }
+        self.bake_step(server, graph, scene_changed);
         Ok(())
     }
 
@@ -1539,6 +1704,13 @@ impl LightShadowTracer for TracedLightShadows {
             ]
         });
 
+        // The sun from its baked maps, where both it needs are baked.
+        let lookup = match (&light, self.bake.as_ref(), self.baked.as_ref()) {
+            (ShadowRayLight::Directional { direction, .. }, Some(bake), Some(baked)) => bake
+                .pick([-direction[0], -direction[1], -direction[2]])
+                .map(|(layers, weight)| (bake, BakedLookup { layers, weight, near: baked.near, band: baked.band })),
+            _ => None,
+        };
         tracer.trace(
             server,
             scene,
@@ -1557,6 +1729,7 @@ impl LightShadowTracer for TracedLightShadows {
                 half_resolution: self.settings.half_resolution && self.half_resolution.is_enabled(),
                 light_key: (u64::from(ctx.light.handle.generation()) << 32) | u64::from(ctx.light.handle.index()),
             },
+            lookup,
         )
     }
 }

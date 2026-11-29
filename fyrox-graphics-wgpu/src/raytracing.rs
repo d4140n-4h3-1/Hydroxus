@@ -700,6 +700,8 @@ pub struct ShadowTracer {
     spare: Vec<ShadowHistory>,
     frame: Option<u32>,
     traced: HashMap<u64, u32>,
+    /// Bound in place of a [`SunBake`]'s maps when there are none.
+    no_bake: (wgpu::TextureView, wgpu::Buffer),
 }
 
 /// How many frames a light's shadows over the frames before are kept for while it is not traced:
@@ -1251,9 +1253,51 @@ impl WgpuGraphicsServer {
                 cutouts[1].clone(),
                 cutouts[2].clone(),
                 texture_entry(SHADOW_MATERIAL_BINDING, non_filtering),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline = mask_pipeline(device, "ShadowRays", &shadow_rays_source(), &layout);
+        let no_bake = {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("NoSunBake"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("NoSunBake"),
+                contents: bytemuck::bytes_of(&GpuSunMap::default()),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            (view, buffer)
+        };
 
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ShadowBlur"),
@@ -1299,6 +1343,7 @@ impl WgpuGraphicsServer {
             ..Default::default()
         });
         Some(ShadowTracer {
+            no_bake,
             pipeline,
             layout,
             sampler,
@@ -1464,6 +1509,7 @@ impl ShadowTracer {
         normals: &GpuTexture,
         materials: &GpuTexture,
         parameters: ShadowRayParameters,
+        bake: Option<(&SunBake, BakedLookup)>,
     ) -> Result<Option<GpuTexture>, FrameworkError> {
         let GpuTextureKind::Rectangle { width, height } = depth.kind() else {
             return Ok(None);
@@ -1541,7 +1587,15 @@ impl ShadowTracer {
             reach_out: f32,
             scale: u32,
             offset: [u32; 2],
+            baked: [u32; 2],
+            baked_weight: f32,
+            near_reach: f32,
+            baked_band: f32,
+            _pad: [f32; 3],
         }
+        // The baked maps, for the sun only.
+        let bake = bake.filter(|_| matches!(parameters.light, ShadowRayLight::Directional { .. }));
+        let bake = bake.and_then(|(bake, lookup)| Some((bake.view.as_ref()?, bake.params.as_ref()?, lookup)));
         let (light_direction, reach, light_position, light_radius, positional, light_size) =
             match parameters.light {
                 ShadowRayLight::Directional {
@@ -1575,7 +1629,13 @@ impl ShadowTracer {
             reach_out: parameters.frame.map_or(0.0, |f| (f as f64 * 0.569_840_291_0).fract() as f32),
             scale: scale as u32,
             offset,
+            baked: bake.map_or([0; 2], |(.., lookup)| lookup.layers),
+            baked_weight: bake.map_or(0.0, |(.., lookup)| lookup.weight),
+            near_reach: bake.map_or(-1.0, |(.., lookup)| lookup.near),
+            baked_band: bake.map_or(1.0, |(.., lookup)| lookup.band.max(0.01)),
+            _pad: [0.0; 3],
         };
+        let (bake_view, bake_params) = bake.map_or((&self.no_bake.0, &self.no_bake.1), |(view, params, _)| (view, params));
 
         let device = &server.state.device;
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1621,6 +1681,8 @@ impl ShadowTracer {
                     binding: SHADOW_MATERIAL_BINDING,
                     resource: wgpu::BindingResource::TextureView(materials.wgpu_view()),
                 },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(bake_view) },
+                wgpu::BindGroupEntry { binding: 10, resource: bake_params.as_entire_binding() },
             ],
         });
 
@@ -1735,6 +1797,368 @@ impl ShadowTracer {
     }
 }
 
+/// The baked sun's shadows' shader (see [`SunBake`]).
+const SUN_BAKE_SHADER: &str = include_str!("shaders/sun_bake.wgsl");
+/// Where the bake binds the scene's cutouts from (see [`cutout_wgsl`]).
+const SUN_BAKE_CUTOUT_BINDING: u32 = 4;
+
+/// One direction's map of a [`SunBake`], as the shaders read it (`SunMap` in
+/// `shaders/sun_bake.wgsl` and `shaders/shadow_rays.wgsl`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuSunMap {
+    /// The plane the rays start from, and how far they reach.
+    origin: [f32; 4],
+    /// Across the map, and where its first texel's middle is along that, in meters.
+    u: [f32; 4],
+    /// Down the map, and the same.
+    v: [f32; 4],
+    /// The direction the light travels.
+    d: [f32; 4],
+    /// Meters a texel across and down; texels across and down.
+    scale: [f32; 4],
+}
+
+impl GpuSunMap {
+    /// The map looking along the light that comes from `toward_light`, covering the box from
+    /// `min` to `max` with `resolution` texels each way.
+    fn of(toward_light: [f32; 3], min: [f32; 3], max: [f32; 3], resolution: u32) -> Self {
+        let length = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let scaled = |a: [f32; 3], k: f32| [a[0] * k, a[1] * k, a[2] * k];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let toward = scaled(toward_light, 1.0 / length(toward_light).max(f32::EPSILON));
+        let d = scaled(toward, -1.0);
+        // Across: level, at right angles to the light; straight overhead, along x.
+        let side = cross(d, [0.0, 1.0, 0.0]);
+        let u = if length(side) > 1.0e-4 { scaled(side, 1.0 / length(side)) } else { [1.0, 0.0, 0.0] };
+        let v = cross(u, d);
+        let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
+        let (mut a, mut b, mut t) = ([f32::MAX, f32::MIN], [f32::MAX, f32::MIN], [f32::MAX, f32::MIN]);
+        for corner in 0..8 {
+            let p = [
+                if corner & 1 == 0 { min[0] } else { max[0] },
+                if corner & 2 == 0 { min[1] } else { max[1] },
+                if corner & 4 == 0 { min[2] } else { max[2] },
+            ];
+            let rel = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+            for (range, axis) in [(&mut a, u), (&mut b, v), (&mut t, d)] {
+                let x = dot(rel, axis);
+                range[0] = range[0].min(x);
+                range[1] = range[1].max(x);
+            }
+        }
+        // A meter short of the box on the light's side, and a meter past it on the other.
+        let origin = [center[0] + d[0] * (t[0] - 1.0), center[1] + d[1] * (t[0] - 1.0), center[2] + d[2] * (t[0] - 1.0)];
+        let reach = t[1] - t[0] + 2.0;
+        let n = resolution as f32;
+        let (du, dv) = ((a[1] - a[0]) / n, (b[1] - b[0]) / n);
+        Self {
+            origin: [origin[0], origin[1], origin[2], reach],
+            u: [u[0], u[1], u[2], a[0] + du * 0.5],
+            v: [v[0], v[1], v[2], b[0] + dv * 0.5],
+            d: [d[0], d[1], d[2], 0.0],
+            scale: [du, dv, n, n],
+        }
+    }
+}
+
+/// Which of a [`SunBake`]'s maps to shadow the light with now, and how: the two baked nearest
+/// the light's direction, blended, and pixels nearer the eye than `near` traced instead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakedLookup {
+    /// The two maps.
+    pub layers: [u32; 2],
+    /// How much of the second.
+    pub weight: f32,
+    /// Within this many meters of the eye, pixels are traced as before.
+    pub near: f32,
+    /// Over this many meters past [`Self::near`], they go over to the maps.
+    pub band: f32,
+}
+
+/// The sun's shadows baked, for a light that crosses the sky the same way day after day: a depth
+/// map of the scene along each of a list of the light's directions over the day, traced against
+/// the scene's geometry (`shaders/sun_bake.wgsl`), over a box of the world. The shadow rays pass
+/// then looks a pixel up in the two maps nearest the light's direction of the moment and blends
+/// them, sending rays only where it is told to - near the eye, where things sway (see
+/// [`BakedLookup`]).
+///
+/// Baking is spread over frames, to a budget of texels a frame ([`Self::bake`]): the maps nearest
+/// the light's direction first. When the scene changes - plants coming in round a walker, a
+/// crown's leaves turning and falling - [`Self::invalidate`] has every map baked again, the old
+/// one used until then; a new list of directions ([`Self::set_directions`]) has them all baked
+/// afresh, and until the two maps a light needs are baked, its shadows are traced.
+pub struct SunBake {
+    min: [f32; 3],
+    max: [f32; 3],
+    resolution: u32,
+    directions: Vec<[f32; 3]>,
+    maps: Vec<GpuSunMap>,
+    /// The next row to bake of each map this round, `resolution` once done; and whether each has
+    /// been baked whole, this round or before.
+    progress: Vec<u32>,
+    baked: Vec<bool>,
+    texture: Option<wgpu::Texture>,
+    view: Option<wgpu::TextureView>,
+    params: Option<wgpu::Buffer>,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl SunBake {
+    /// Bakes over the box from `min` to `max`, `resolution` texels each way (rounded up to an
+    /// even number); [`None`] without ray tracing hardware.
+    pub fn new(server: &WgpuGraphicsServer, min: [f32; 3], max: [f32; 3], resolution: u32) -> Option<Self> {
+        if !server.ray_tracing {
+            return None;
+        }
+        let device = &server.state.device;
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let cutouts = cutout_layout_entries(SUN_BAKE_CUTOUT_BINDING, compute);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("SunBake"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: compute,
+                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: compute,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                cutouts[0].clone(),
+                cutouts[1].clone(),
+                cutouts[2].clone(),
+            ],
+        });
+        let (enable, rest) = SUN_BAKE_SHADER.split_once('\n').unwrap_or(("", SUN_BAKE_SHADER));
+        let source = format!("{enable}\n{}{rest}", cutout_wgsl(SUN_BAKE_CUTOUT_BINDING));
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("SunBake"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("SunBake"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("SunBake"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("bake_rows"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Some(Self {
+            min,
+            max,
+            resolution: resolution.max(2).next_multiple_of(2),
+            directions: Vec::new(),
+            maps: Vec::new(),
+            progress: Vec::new(),
+            baked: Vec::new(),
+            texture: None,
+            view: None,
+            params: None,
+            layout,
+            pipeline,
+        })
+    }
+
+    /// The light's directions over the day to bake, each towards the light. The maps are all
+    /// baked afresh; the light's shadows are traced until the two it needs are.
+    pub fn set_directions(&mut self, server: &WgpuGraphicsServer, directions: &[[f32; 3]]) {
+        let device = &server.state.device;
+        self.directions = directions.to_vec();
+        self.maps = directions.iter().map(|&d| GpuSunMap::of(d, self.min, self.max, self.resolution)).collect();
+        self.progress = vec![0; directions.len()];
+        self.baked = vec![false; directions.len()];
+        let layers = directions.len().max(1) as u32;
+        let fits = self.texture.as_ref().is_some_and(|t| t.depth_or_array_layers() == layers);
+        if !fits {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("SunBake"),
+                size: wgpu::Extent3d { width: self.resolution / 2, height: self.resolution, depth_or_array_layers: layers },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Uint,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.view = Some(texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }));
+            self.texture = Some(texture);
+        }
+        let maps = if self.maps.is_empty() { vec![GpuSunMap::default()] } else { self.maps.clone() };
+        self.params = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("SunBake"),
+            contents: bytemuck::cast_slice(&maps),
+            usage: wgpu::BufferUsages::STORAGE,
+        }));
+    }
+
+    /// The scene has changed: every map is baked again, each used as it was until it is.
+    pub fn invalidate(&mut self) {
+        self.progress.iter_mut().for_each(|p| *p = 0);
+    }
+
+    /// Whether any map is still to be baked this round.
+    pub fn needs_baking(&self) -> bool {
+        self.progress.iter().any(|&p| p < self.resolution)
+    }
+
+    /// How many bytes the maps take on the GPU.
+    pub fn bytes(&self) -> u64 {
+        self.resolution as u64 * self.resolution as u64 * 2 * self.directions.len() as u64
+    }
+
+    fn nearest(&self, toward_light: [f32; 3]) -> Vec<(usize, f32)> {
+        nearest_directions(&self.directions, toward_light)
+    }
+
+    /// Bakes up to `texels` texels, recorded into `encoder`, against `scene`: first the maps the
+    /// light coming from `toward_light` needs that were never baked, then the rest in order of
+    /// nearness, those never baked before those baked before. Returns how many it baked.
+    pub fn bake(
+        &mut self,
+        server: &WgpuGraphicsServer,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &RayTracedScene,
+        toward_light: [f32; 3],
+        texels: u64,
+    ) -> u64 {
+        let (Some(view), Some(params)) = (self.view.as_ref(), self.params.as_ref()) else {
+            return 0;
+        };
+        let mut order = self.nearest(toward_light);
+        // Never baked before what has an older bake to show meanwhile, nearness kept within each.
+        order.sort_by_key(|&(i, _)| self.baked[i]);
+        let device = &server.state.device;
+        let cutouts = scene.cutout_entries(SUN_BAKE_CUTOUT_BINDING);
+        let row_texels = self.resolution as u64;
+        let mut left = texels.max(row_texels);
+        let mut done = 0;
+        for (layer, _) in order {
+            if left < row_texels {
+                break;
+            }
+            let first_row = self.progress[layer];
+            if first_row >= self.resolution {
+                continue;
+            }
+            let rows = ((left / row_texels) as u32).min(self.resolution - first_row);
+            #[repr(C)]
+            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+            struct Bake {
+                layer: u32,
+                first_row: u32,
+                rows: u32,
+                pad: u32,
+            }
+            let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("SunBake"),
+                contents: bytemuck::bytes_of(&Bake { layer: layer as u32, first_row, rows, pad: 0 }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SunBake"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: scene.tlas.as_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: uniforms.as_entire_binding() },
+                    cutouts[0].clone(),
+                    cutouts[1].clone(),
+                    cutouts[2].clone(),
+                ],
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("SunBake"), timestamp_writes: None });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups((self.resolution / 2).div_ceil(8), rows.div_ceil(8), 1);
+            }
+            self.progress[layer] = first_row + rows;
+            if self.progress[layer] >= self.resolution {
+                self.baked[layer] = true;
+            }
+            let baked = rows as u64 * row_texels;
+            left -= baked;
+            done += baked;
+        }
+        done
+    }
+
+    /// The two maps to shadow the light coming from `toward_light` with, and how much of the
+    /// second: the two whose directions are nearest it, if both have been baked; else [`None`],
+    /// and the light is traced.
+    pub fn pick(&self, toward_light: [f32; 3]) -> Option<([u32; 2], f32)> {
+        pick_maps(&self.directions, &self.baked, toward_light)
+    }
+}
+
+/// `directions` in order of how near each is to `toward_light`, nearest first, by index, with
+/// the angle between them, in radians.
+fn nearest_directions(directions: &[[f32; 3]], toward_light: [f32; 3]) -> Vec<(usize, f32)> {
+    let length = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(f32::EPSILON);
+    let l = length(toward_light);
+    let mut order: Vec<(usize, f32)> = directions
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let cos = (d[0] * toward_light[0] + d[1] * toward_light[1] + d[2] * toward_light[2]) / (length(*d) * l);
+            (i, cos.clamp(-1.0, 1.0).acos())
+        })
+        .collect();
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    order
+}
+
+/// See [`SunBake::pick`]: of maps looking along `directions`, `baked` saying which are.
+fn pick_maps(directions: &[[f32; 3]], baked: &[bool], toward_light: [f32; 3]) -> Option<([u32; 2], f32)> {
+    let order = nearest_directions(directions, toward_light);
+    let (&(a, angle_a), &(b, angle_b)) = (order.first()?, order.get(1).or(order.first())?);
+    if !baked[a] || !baked[b] {
+        return None;
+    }
+    let weight = if a == b { 0.0 } else { angle_a / (angle_a + angle_b).max(f32::EPSILON) };
+    Some(([a as u32, b as u32], weight))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1768,6 +2192,54 @@ mod test {
     #[test]
     fn the_pose_shader_is_valid() {
         validate(POSE_SHADER);
+    }
+
+    #[test]
+    fn the_sun_bake_shader_is_valid() {
+        let (enable, rest) = SUN_BAKE_SHADER.split_once('\n').unwrap();
+        validate(&format!("{enable}\n{}{rest}", cutout_wgsl(SUN_BAKE_CUTOUT_BINDING)));
+    }
+
+    #[test]
+    fn a_sun_map_covers_the_box_from_above_the_light_side() {
+        let (min, max) = ([-10.0, -2.0, -20.0], [10.0, 8.0, 20.0]);
+        for toward in [[0.0, 1.0, 0.0], [0.3, 0.8, -0.2], [-0.9, 0.15, 0.4]] {
+            let map = GpuSunMap::of(toward, min, max, 64);
+            let sub = |a: [f32; 3], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            let dot = |a: [f32; 3], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            // The light travels the other way to `toward`.
+            let length = (toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]).sqrt();
+            assert!((dot([-toward[0] / length, -toward[1] / length, -toward[2] / length], map.d) - 1.0).abs() < 1.0e-5);
+            for corner in 0..8 {
+                let p = [
+                    if corner & 1 == 0 { min[0] } else { max[0] },
+                    if corner & 2 == 0 { min[1] } else { max[1] },
+                    if corner & 4 == 0 { min[2] } else { max[2] },
+                ];
+                let rel = sub(p, map.origin);
+                // On the map, texels counted from the first's middle...
+                let x = (dot(rel, map.u) - map.u[3]) / map.scale[0];
+                let y = (dot(rel, map.v) - map.v[3]) / map.scale[1];
+                assert!((-0.51..=63.51).contains(&x) && (-0.51..=63.51).contains(&y), "{toward:?} corner {corner}: {x}, {y}");
+                // ...and between the plane the rays start from and their reach.
+                let along = dot(rel, map.d);
+                assert!(along > 0.0 && along < map.origin[3], "{toward:?} corner {corner}: {along} of {}", map.origin[3]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_maps_nearest_the_light_are_blended_once_both_are_baked() {
+        let up = |degrees: f32| [degrees.to_radians().cos(), degrees.to_radians().sin(), 0.0];
+        let directions = [up(10.0), up(30.0), up(50.0), up(70.0)];
+        // A third of the way from 30 to 50 degrees.
+        let ([a, b], weight) = pick_maps(&directions, &[true; 4], up(36.0)).expect("baked");
+        assert_eq!((a, b), (1, 2));
+        assert!((weight - 0.3).abs() < 1.0e-3, "{weight}");
+        // One of them not baked yet: traced meanwhile.
+        assert!(pick_maps(&directions, &[true, true, false, true], up(36.0)).is_none());
+        // One direction alone (the clock stopped): that map, all of it.
+        assert_eq!(pick_maps(&directions[..1], &[true], up(25.0)), Some(([0, 0], 0.0)));
     }
 
     #[test]

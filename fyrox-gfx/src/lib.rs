@@ -72,7 +72,7 @@ pub use moving::{MovingThing, MovingThings};
 pub use grass::{GrassCard, GrassField, GrassMap, GrassSettings};
 pub use occlusion::AmbientOcclusion;
 #[cfg(feature = "raytracing")]
-pub use raytraced_shadows::RayTracedShadows;
+pub use raytraced_shadows::{BakedSun, RayTracedShadows, SunPath};
 pub use reflections::Reflections;
 pub use refraction::{replace_materials, GlassMaterial};
 pub use shadows::{LightBudget, ShadowBudget, SoftShadows};
@@ -193,6 +193,11 @@ pub struct GraphicsEffects {
     #[visit(skip)]
     #[reflect(hidden)]
     half_resolution_switch: Switch,
+    /// The sun's shadows baked, if wanted (see [`Self::with_baked_sun`]).
+    #[cfg(feature = "raytracing")]
+    #[visit(skip)]
+    #[reflect(hidden)]
+    baked_sun: Option<BakedSun>,
     /// Grass, if wanted (see [`Self::with_grass`]), and the field it grows on, for the game.
     #[cfg(feature = "raytracing")]
     #[visit(skip)]
@@ -261,6 +266,8 @@ impl Default for GraphicsEffects {
             shadows_traced: false,
             shadow_switch: ShadowSwitch::default(),
             half_resolution_switch: Switch::default(),
+            #[cfg(feature = "raytracing")]
+            baked_sun: None,
             #[cfg(feature = "raytracing")]
             grass: None,
             #[cfg(feature = "raytracing")]
@@ -473,6 +480,14 @@ impl GraphicsEffects {
         self
     }
 
+    /// With [`Self::with_ray_traced_shadows`], bakes the sun's shadows and traces them only near
+    /// the eye: see [`BakedSun`]. The game keeps `baked.path` set to its sun's path over the day.
+    #[cfg(feature = "raytracing")]
+    pub fn with_baked_sun(mut self, baked: BakedSun) -> Self {
+        self.baked_sun = Some(baked);
+        self
+    }
+
     /// Traces reflections on surfaces facing upwards. Off by default.
     pub fn with_reflections(mut self, reflections: Reflections) -> Self {
         self.reflections = Some(reflections);
@@ -562,6 +577,7 @@ impl Plugin for GraphicsEffects {
                             self.shadow_switch.clone(),
                             self.half_resolution_switch.clone(),
                             temporal,
+                            self.baked_sun.clone(),
                         ),
                     )));
                 }

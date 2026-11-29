@@ -45,6 +45,7 @@ executor.add_plugin(MyGame::default());
 | `double_sided` | Surfaces seen from both sides (`make_double_sided`) | Used per mesh |
 | `moving` | What moves in the scene, so that TAA leaves no ghost behind it | Used per frame |
 | `raytraced_shadows` * | Every light's shadows traced with ray-query hardware, soft or hard, through alpha-tested cutouts; falls back to shadow maps without the hardware | Off |
+| `raytraced_shadows` (`BakedSun`) * | The sun's shadows baked into depth maps along its path over the day (`SunPath`, set by the game), blended from the two nearest; traced only near the eye, where things sway | Off |
 | `area_lights` * | Glowing rectangles that light what is round them, with soft traced shadows | Off until set |
 | `grass` * | Grass-card clumps around the eye drawn straight into the G-Buffer in one instanced draw | Off |
 | `yoctite` * | The scene's meshes drawn as Yoctite clusters at the level of detail they need; optionally lit by Candelite | Off |
@@ -55,7 +56,7 @@ executor.add_plugin(MyGame::default());
 ### Builder methods
 
 - **Turning things on:** `with_ray_traced_shadows` (`RayTracedShadows::hard()` for sharp
-  edges), `with_reflections`, `with_distance_blur`, `with_grass`, `with_yoctite`,
+  edges), `with_baked_sun` (with it), `with_reflections`, `with_distance_blur`, `with_grass`, `with_yoctite`,
   `with_candelite`, `with_candelite_strength`.
 - **Settings and turning things off:** `with_soft_shadows` / `without_soft_shadows`,
   `with_shadow_budget` / `without_shadow_budget`, `with_light_budget` /

@@ -56,6 +56,26 @@ struct Uniforms {
     scale: u32,
     offsetX: u32,
     offsetY: u32,
+    // The sun's baked shadows (see `baked`): the two maps and how much of the second; within
+    // `nearReach` meters of the eye the pixel is traced instead, and over `bakedBand` past it the
+    // two are blended. `nearReach` below zero: no maps, everything traced.
+    bakedA: u32,
+    bakedB: u32,
+    bakedWeight: f32,
+    nearReach: f32,
+    bakedBand: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+};
+
+// One direction's baked map (see sun_bake.wgsl).
+struct SunMap {
+    origin: vec4f,
+    u: vec4f,
+    v: vec4f,
+    d: vec4f,
+    scale: vec4f,
 };
 
 @group(0) @binding(0) var sceneGeometry: acceleration_structure;
@@ -65,6 +85,9 @@ struct Uniforms {
 @group(0) @binding(4) var sceneNormal: texture_2d<f32>;
 // Metallic, roughness, occlusion; alpha one minus how much light comes through from behind.
 @group(0) @binding(8) var sceneMaterial: texture_2d<f32>;
+// The sun's baked maps, two texels a word, and where each looks from.
+@group(0) @binding(9) var sunMapTexels: texture_2d_array<u32>;
+@group(0) @binding(10) var<storage, read> sunMaps: array<SunMap>;
 
 // A triangle covering the screen, from the vertex index alone.
 @vertex
@@ -176,6 +199,68 @@ fn position_error(uv: vec2f, depth: f32, position: vec3f) -> f32 {
     return max(depth_error(uv, depth, position), range * SHARE);
 }
 
+// How far along the light's way texel `texel` of map `layer` stopped, in meters; past `far` where
+// nothing stopped it, or the texel is off the map.
+fn baked_depth(layer: u32, texel: vec2i, map: SunMap, far: f32) -> f32 {
+    let size = vec2i(map.scale.zw);
+    if (any(texel < vec2i(0)) || any(texel >= size)) {
+        return far;
+    }
+    let word = textureLoad(sunMapTexels, vec2i(texel.x / 2, texel.y), layer, 0).x;
+    let fraction = (word >> (16u * u32(texel.x & 1))) & 0xFFFFu;
+    if (fraction == 0xFFFFu) {
+        return far;
+    }
+    return f32(fraction) / 65535.0 * map.origin.w;
+}
+
+// How much of the sun reaches `position` (off the surface whose normal is `normal`) by baked map
+// `layer`: a few texels round where it falls are asked whether what stopped the light there lies
+// nearer the sun than it. Their spread is the shadow's soft edge - as wide as the sun's disk makes
+// it at the distance between the pixel and what shades it, found first, and never under a texel -
+// turned by `rotation` from pixel to pixel and frame to frame, for the blur and the frames
+// averaged after to smooth.
+fn baked(layer: u32, position: vec3f, normal: vec3f, rotation: f32) -> f32 {
+    const TAU = 6.28318531;
+    const GOLDEN_ANGLE = 2.39996323;
+    let map = sunMaps[layer];
+    let rel = position - map.origin.xyz;
+    let at = vec2f((dot(rel, map.u.xyz) - map.u.w) / map.scale.x, (dot(rel, map.v.xyz) - map.v.w) / map.scale.y);
+    let along = dot(rel, map.d.xyz);
+    let texel = max(map.scale.x, map.scale.y);
+    // Slope-scaled: a surface the light grazes spans many depths within a texel.
+    let cosine = clamp(dot(normal, -map.d.xyz), 0.05, 1.0);
+    let slope = min(sqrt(1.0 - cosine * cosine) / cosine, 4.0);
+    let bias = texel * (0.75 + 0.75 * slope) + 0.03;
+    let far = along + 1.0e6;
+
+    // What shades it, on average, and how far from it.
+    var blockers = 0.0;
+    var gap = 0.0;
+    for (var i = 0u; i < 6u; i++) {
+        let theta = f32(i) * GOLDEN_ANGLE + rotation * TAU;
+        let r = 2.0 * sqrt((f32(i) + 0.5) / 6.0);
+        let depth = baked_depth(layer, vec2i(floor(at + vec2f(cos(theta), sin(theta)) * r + 0.5)), map, far);
+        if (depth < along - bias) {
+            blockers += 1.0;
+            gap += along - depth;
+        }
+    }
+    if (blockers == 0.0) {
+        return 1.0;
+    }
+    // The soft edge, in texels: the sun's disk seen across the gap.
+    let spread = clamp(gap / blockers * uniforms.lightSize / texel, 0.75, 6.0);
+    var lit = 0.0;
+    for (var i = 0u; i < 12u; i++) {
+        let theta = f32(i) * GOLDEN_ANGLE + rotation * TAU;
+        let r = spread * sqrt((f32(i) + 0.5) / 12.0);
+        let depth = baked_depth(layer, vec2i(floor(at + vec2f(cos(theta), sin(theta)) * r + 0.5)), map, far);
+        lit += select(0.0, 1.0, depth >= along - bias);
+    }
+    return lit / 12.0;
+}
+
 @fragment
 fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
     // The screen's pixel this one of the mask traces.
@@ -220,6 +305,26 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
         origin = position - normal * (uniforms.bias + position_error(uv, depth, position));
     }
 
+    // Far enough off, the sun's baked maps; near, traced, where things sway.
+    var fromMaps = -1.0;
+    var mapShare = 0.0;
+    if (uniforms.nearReach >= 0.0 && uniforms.positional == 0u) {
+        let range = distance(position, world_at(uv, 0.0));
+        mapShare = smoothstep(uniforms.nearReach, uniforms.nearReach + uniforms.bakedBand, range);
+        if (mapShare > 0.0) {
+            let rotation = fract(pattern(vec2i(fragCoord.xy)).x + uniforms.turn);
+            let side = select(normal, -normal, dot(normal, toLight) <= 0.0);
+            fromMaps = mix(
+                baked(uniforms.bakedA, origin, side, rotation),
+                baked(uniforms.bakedB, origin, side, rotation),
+                uniforms.bakedWeight,
+            );
+            if (mapShare >= 1.0) {
+                return vec4f(vec3f(fromMaps), 1.0);
+            }
+        }
+    }
+
     let count = max(uniforms.sampleCount, 1u);
     let t = tangent(toLight);
     let b = cross(toLight, t);
@@ -255,5 +360,9 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
             lit += transmitted(origin, normalize(toLight + spread), uniforms.reach);
         }
     }
-    return vec4f(lit / f32(count), 1.0);
+    let traced = lit / f32(count);
+    if (fromMaps >= 0.0) {
+        return vec4f(mix(traced, vec3f(fromMaps), mapShare), 1.0);
+    }
+    return vec4f(traced, 1.0);
 }
