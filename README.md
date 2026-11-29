@@ -52,6 +52,7 @@ the [API docs](https://docs.rs/fyrox/) and the
 ## Credits and licence
 
 Hydroxus is a fork of [Fyrox](https://github.com/FyroxEngine/Fyrox), Copyright (c) 2019-present
-Dmitry Stepanov and Fyrox Engine contributors, and like Fyrox is released under the MIT licence
+Dmitry Stepanov and Fyrox Engine contributors; Hydroxus's own changes are Copyright (c) 2026-present
+VulpesPhantasma. Like Fyrox it is released under the MIT licence
 ([`LICENSE.md`](LICENSE.md)). It is not affiliated with or endorsed by the Fyrox project. If you
 would like to support Fyrox itself, see [its README](https://github.com/FyroxEngine/Fyrox#support).
