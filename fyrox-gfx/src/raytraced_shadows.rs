@@ -495,6 +495,19 @@ impl SunPath {
     }
 }
 
+/// What changed in the scene traced since the last frame, for the sun's baked maps: nothing they
+/// see, what lies within these spheres (centers and radii), or too much to tell.
+enum BakeChanges {
+    None,
+    Within(Vec<([f32; 3], f32)>),
+    All,
+}
+
+/// Past this many places changed in a frame, the sun's maps are all baked again rather than
+/// place by place.
+const MOST_CHANGED_PLACES: usize = 512;
+
+
 /// The sun's baked maps, shared between the shadows that bake them and Candelite, which bounces
 /// the sun's light by them.
 pub(crate) type SharedSunBake = Rc<RefCell<Option<SunBake>>>;
@@ -503,6 +516,11 @@ pub(crate) type SharedSunBake = Rc<RefCell<Option<SunBake>>>;
 /// two the light needs are baked; and while they are not, and its shadows are traced meanwhile.
 const BAKE_MS: f32 = 1.0;
 const BAKE_CATCH_UP_MS: f32 = 6.0;
+/// How many frames the eye has to stand still for the tiles of the sun's maps something changed
+/// in to be baked again. Rays across a forest take milliseconds each whatever few of them a frame
+/// traces, and baking them as plants streamed in round a walker cost every frame as much: those
+/// near the walker are traced meanwhile, and the rest are baked once they stop.
+const STILL_FRAMES: u32 = 30;
 
 /// How far, in meters, a bent mesh's vertices may have moved since its shadow's geometry was
 /// last bent before it is bent again: less than a soft shadow shows.
@@ -850,6 +868,11 @@ pub struct TracedLightShadows {
     baked_last: bool,
     /// The scene's sun, once found.
     sun: Handle<Node>,
+    /// Where the eye was last frame, and for how many frames it has stood still: the tiles of
+    /// the sun's maps something changed in are baked again only once it has (see
+    /// [`STILL_FRAMES`]).
+    last_eye: Option<Vector3<f32>>,
+    still_frames: u32,
     /// Whether the frames are averaged after (temporal anti-aliasing), so the rays can turn over
     /// the light from frame to frame.
     turn_over_frames: bool,
@@ -876,6 +899,14 @@ pub struct TracedLightShadows {
     /// as: the still part of the scene traced is placed again only when that changes.
     twins: Vec<Placed>,
     still_key: Vec<(Shape, [f32; 12], u8)>,
+    /// Each node placed's bounds as a sphere, as last seen: where it was, to bake the sun's maps
+    /// again there once it has gone.
+    spheres: FxHashMap<Handle<Node>, ([f32; 3], f32)>,
+    /// The nodes whose places changed this frame - come, gone, moved, or blocking light
+    /// differently - as `prepare` visits them, for the sun's baked maps.
+    changed_nodes: Vec<Handle<Node>>,
+    /// Whether every node was looked at afresh this frame, so that what changed is not known.
+    all_changed: bool,
     /// The meshes standing still, traced together, by where they are; and last frame's, to tell
     /// when one has come or gone.
     batches: FxHashMap<BatchKey, Batch>,
@@ -933,6 +964,17 @@ struct Contrib {
     bent: Vec<(usize, Vec<f32>)>,
 }
 
+/// Where a node's surfaces are placed and how they block light, leaving out what geometry they
+/// are traced with: what the sun's baked maps see of it.
+fn place_signature(contrib: &Contrib) -> Vec<(usize, [f32; 12], Option<Blocks>, Option<u64>)> {
+    contrib
+        .placed
+        .iter()
+        .map(|(_, transform, _, n, how)| (*n, *transform, Some(*how), None))
+        .chain(contrib.fixed.iter().map(|(_, (_, n, at, data))| (*n, *at, None, Some(*data))))
+        .collect()
+}
+
 /// How many of a bending mesh's surfaces show their bend from `distance` meters, given each one's
 /// sway times its scale: as `prepare` decides it.
 fn bend_class(reaches: &[f32], distance: f32, bend_reach: f32) -> usize {
@@ -988,6 +1030,8 @@ impl TracedLightShadows {
             bake_texels: 1 << 18,
             baked_last: false,
             sun: Handle::NONE,
+            last_eye: None,
+            still_frames: 0,
             turn_over_frames,
             tracer: None,
             scene,
@@ -1001,6 +1045,9 @@ impl TracedLightShadows {
             was_placed: Default::default(),
             twins: Default::default(),
             still_key: Default::default(),
+            spheres: Default::default(),
+            changed_nodes: Vec::new(),
+            all_changed: false,
             batches: Default::default(),
             fixed: Default::default(),
             was_fixed: Default::default(),
@@ -1030,10 +1077,56 @@ impl TracedLightShadows {
         Some(toward.into())
     }
 
+    /// Where the places traced changed since last frame (`placed` and `fixed` last frame's,
+    /// `was_placed` and `was_fixed` this one's): each surface placed, still or put together
+    /// with others, that came, went, moved or blocks light differently, by its node's bounds -
+    /// now, and as last seen.
+    fn changed_places(&mut self, graph: &Graph) -> BakeChanges {
+        let mut nodes = std::mem::take(&mut self.changed_nodes);
+        nodes.sort_unstable();
+        nodes.dedup();
+        let all = std::mem::take(&mut self.all_changed) || nodes.len() > MOST_CHANGED_PLACES;
+        let mut spheres: Vec<([f32; 3], f32)> = Vec::new();
+        for &handle in &nodes {
+            // Where it was, as last seen, and where it is; its bounds kept, for when it goes.
+            spheres.extend(self.spheres.get(&handle).copied());
+            let placed = self
+                .contribs
+                .get(handle.index() as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|c| c.handle == handle && (!c.placed.is_empty() || !c.fixed.is_empty()));
+            match graph.try_get_node(handle) {
+                Ok(node) if placed => {
+                    let bounds = node.world_bounding_box();
+                    let center = bounds.center();
+                    let sphere = ([center.x, center.y, center.z], (bounds.max - bounds.min).norm() * 0.5);
+                    self.spheres.insert(handle, sphere);
+                    spheres.push(sphere);
+                }
+                _ => {
+                    self.spheres.remove(&handle);
+                }
+            }
+        }
+        if all {
+            BakeChanges::All
+        } else if spheres.is_empty() {
+            BakeChanges::None
+        } else {
+            BakeChanges::Within(spheres)
+        }
+    }
+
     /// Keeps the sun's baked maps up to date (see [`BakedSun`]): made once, baked afresh for a new
     /// path, again where `scene_changed`, and baked a share a frame, the share steered towards
     /// [`BAKE_MS`] of GPU time - [`BAKE_CATCH_UP_MS`] while the light's own two maps are not baked.
-    fn bake_step(&mut self, server: &WgpuGraphicsServer, graph: &Graph, scene_changed: bool) {
+    fn bake_step(&mut self, server: &WgpuGraphicsServer, graph: &Graph, changes: BakeChanges, eye: Option<Vector3<f32>>) {
+        let moved = match (eye, self.last_eye) {
+            (Some(now), Some(was)) => (now - was).norm() > 0.01,
+            _ => true,
+        };
+        self.last_eye = eye;
+        self.still_frames = if moved { 0 } else { self.still_frames.saturating_add(1) };
         let Some(baked) = self.baked.as_ref() else {
             return;
         };
@@ -1062,10 +1155,19 @@ impl TracedLightShadows {
                 directions.len(),
                 bake.bytes() as f64 / 1048576.0
             ));
-        } else if scene_changed {
-            bake.invalidate();
+        } else {
+            match changes {
+                BakeChanges::None => {}
+                BakeChanges::Within(spheres) => {
+                    for (center, radius) in spheres {
+                        bake.invalidate_sphere(center, radius);
+                    }
+                }
+                BakeChanges::All => bake.invalidate(),
+            }
         }
-        if !bake.needs_baking() {
+        // Only tiles something changed in left to bake, and the eye on the move: later.
+        if !bake.needs_baking() || (!bake.has_whole_work() && self.still_frames < STILL_FRAMES) {
             self.baked_last = false;
             return;
         }
@@ -1074,7 +1176,8 @@ impl TracedLightShadows {
         if self.baked_last {
             if let Some(took) = server.gpu_latest("Lighting: sun bake").filter(|&ms| ms > 0.01) {
                 let factor = (target / took).sqrt().clamp(0.5, 2.0);
-                self.bake_texels = ((self.bake_texels as f32 * factor) as u64).clamp(u64::from(resolution), 1 << 24);
+                let tile = u64::from(fyrox_graphics_wgpu::raytracing::SUN_TILE * fyrox_graphics_wgpu::raytracing::SUN_TILE);
+                self.bake_texels = ((self.bake_texels as f32 * factor) as u64).clamp(tile, 1 << 24);
             }
         }
         server.flush_active_pass();
@@ -1183,6 +1286,7 @@ impl LightShadowTracer for TracedLightShadows {
                 self.contribs.clear();
                 self.revisit.clear();
                 self.bend_wanted.clear();
+                self.all_changed = true;
                 visit.extend(graph.pair_iter().map(|(handle, _)| handle));
             }
             Some(changes) => {
@@ -1228,6 +1332,8 @@ impl LightShadowTracer for TracedLightShadows {
             // What was kept for this slot goes, if it was this node's or a node's now gone; the
             // weights its surfaces were last bent by stay with it.
             let mut carried: Vec<(usize, Vec<f32>)> = Vec::new();
+            // Where this node was placed before, if it was: to tell whether that changed.
+            let mut before: Option<Vec<(usize, [f32; 12], Option<Blocks>, Option<u64>)>> = None;
             if self.contribs[slot]
                 .as_ref()
                 .is_some_and(|c| c.handle == handle || graph.try_get_node(c.handle).is_err())
@@ -1235,11 +1341,18 @@ impl LightShadowTracer for TracedLightShadows {
                 if let Some(old) = self.contribs[slot].take() {
                     self.bend_wanted.remove(&old.handle);
                     if old.handle == handle {
+                        before = Some(place_signature(&old));
                         carried = old.bent;
+                    } else if !old.placed.is_empty() || !old.fixed.is_empty() {
+                        // A node gone, its slot another's now.
+                        self.changed_nodes.push(old.handle);
                     }
                 }
             }
             let Ok(node) = graph.try_get_node(handle) else {
+                if before.as_ref().is_some_and(|b| !b.is_empty()) {
+                    self.changed_nodes.push(handle);
+                }
                 continue;
             };
             let contrib: Option<Contrib> = 'node: {
@@ -1409,6 +1522,10 @@ impl LightShadowTracer for TracedLightShadows {
             }
             Some(out)
             };
+            let after = contrib.as_ref().map(place_signature).unwrap_or_default();
+            if before.unwrap_or_default() != after {
+                self.changed_nodes.push(handle);
+            }
             self.contribs[slot] = contrib;
         }
 
@@ -1626,14 +1743,22 @@ impl LightShadowTracer for TracedLightShadows {
             if self.tracer.is_none() {
                 self.tracer = server.create_shadow_tracer();
             }
-            self.bake_step(server, graph, false);
+            self.changed_nodes.clear();
+            self.bake_step(server, graph, BakeChanges::None, camera);
             return Ok(());
         }
         // Moved, come, gone or cut out afresh - not merely bent, nor given geometry of its own to
-        // bend - the baked maps are out of date.
+        // bend - the baked maps are out of date where it is, and where it was.
         let placed_alike = self.placed.len() == self.was_placed.len()
             && self.placed.iter().zip(&self.was_placed).all(|(a, b)| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4);
-        let scene_changed = !placed_alike || !fixed_same || built_still > 0;
+        let _ = built_still;
+        let _ = placed_alike;
+        let bake_changes = if self.baked.is_none() {
+            self.changed_nodes.clear();
+            BakeChanges::None
+        } else {
+            self.changed_places(graph)
+        };
         let placed = &self.was_placed;
 
         // What stands still - the still meshes put together, copies of shared shapes, and the
@@ -1706,7 +1831,7 @@ impl LightShadowTracer for TracedLightShadows {
         if self.tracer.is_none() {
             self.tracer = server.create_shadow_tracer();
         }
-        self.bake_step(server, graph, scene_changed);
+        self.bake_step(server, graph, bake_changes, camera);
         Ok(())
     }
 

@@ -1905,6 +1905,12 @@ impl ShadowTracer {
 const SUN_BAKE_SHADER: &str = include_str!("shaders/sun_bake.wgsl");
 /// Where the bake binds the scene's cutouts from (see [`cutout_wgsl`]).
 const SUN_BAKE_CUTOUT_BINDING: u32 = 4;
+/// Where the bake binds its list of tiles.
+const SUN_BAKE_TILES_BINDING: u32 = 7;
+/// A tile of a [`SunBake`]'s maps, texels across and down: what it bakes at a time. Small, so
+/// that its budget can be kept to: a ray across a forest at a low sun costs many in the open, and
+/// a tile of 64 such rows took ten milliseconds and more.
+pub const SUN_TILE: u32 = 16;
 
 /// One direction's map of a [`SunBake`], as the shaders read it (`SunMap` in
 /// `shaders/sun_bake.wgsl` and `shaders/shadow_rays.wgsl`).
@@ -1999,9 +2005,11 @@ pub struct SunBake {
     resolution: u32,
     directions: Vec<[f32; 3]>,
     maps: Vec<GpuSunMap>,
-    /// The next row to bake of each map this round, `resolution` once done; and whether each has
-    /// been baked whole, this round or before.
+    /// The next tile to bake of each map this round, all of its tiles once done; the tiles of
+    /// each to bake again, where the scene changed; and whether each has been baked whole, this
+    /// round or before.
     progress: Vec<u32>,
+    stale: Vec<std::collections::BTreeSet<u32>>,
     baked: Vec<bool>,
     /// How many times each map has been baked whole: what is lit by a map is lit again when its
     /// count changes.
@@ -2075,6 +2083,16 @@ impl SunBake {
                 cutouts[0].clone(),
                 cutouts[1].clone(),
                 cutouts[2].clone(),
+                wgpu::BindGroupLayoutEntry {
+                    binding: SUN_BAKE_TILES_BINDING,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let (enable, rest) = SUN_BAKE_SHADER.split_once('\n').unwrap_or(("", SUN_BAKE_SHADER));
@@ -2092,7 +2110,7 @@ impl SunBake {
             label: Some("SunBake"),
             layout: Some(&pipeline_layout),
             module: &module,
-            entry_point: Some("bake_rows"),
+            entry_point: Some("bake_tiles"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -2103,6 +2121,7 @@ impl SunBake {
             directions: Vec::new(),
             maps: Vec::new(),
             progress: Vec::new(),
+            stale: Vec::new(),
             baked: Vec::new(),
             rounds: Vec::new(),
             texture: None,
@@ -2120,6 +2139,7 @@ impl SunBake {
         self.directions = directions.to_vec();
         self.maps = directions.iter().map(|&d| GpuSunMap::of(d, self.min, self.max, self.resolution)).collect();
         self.progress = vec![0; directions.len()];
+        self.stale = vec![Default::default(); directions.len()];
         self.baked = vec![false; directions.len()];
         self.rounds = vec![0; directions.len()];
         let layers = directions.len().max(1) as u32;
@@ -2149,14 +2169,51 @@ impl SunBake {
         }));
     }
 
-    /// The scene has changed: every map is baked again, each used as it was until it is.
+    /// The scene has changed all over: every map is baked again, each used as it was until it
+    /// is.
     pub fn invalidate(&mut self) {
         self.progress.iter_mut().for_each(|p| *p = 0);
     }
 
-    /// Whether any map is still to be baked this round.
+    /// Something within `radius` of `center` has changed - come, gone, moved, or cut out afresh:
+    /// the tiles of each map it falls in, along that map's light, are baked again (before what
+    /// is left of any whole map), each used as it was until then. A walker's plants streaming in
+    /// round them have a few tiles baked again, not every map.
+    pub fn invalidate_sphere(&mut self, center: [f32; 3], radius: f32) {
+        let across = self.tiles_across();
+        for (layer, map) in self.maps.iter().enumerate() {
+            let rel = [center[0] - map.origin[0], center[1] - map.origin[1], center[2] - map.origin[2]];
+            let dot = |axis: [f32; 4]| rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2];
+            let x = (dot(map.u) - map.u[3]) / map.scale[0];
+            let y = (dot(map.v) - map.v[3]) / map.scale[1];
+            let (rx, ry) = (radius / map.scale[0] + 1.0, radius / map.scale[1] + 1.0);
+            if x + rx < 0.0 || y + ry < 0.0 || x - rx >= self.resolution as f32 || y - ry >= self.resolution as f32 {
+                continue;
+            }
+            let tile = |t: f32| (t.max(0.0) as u32 / SUN_TILE).min(across - 1);
+            for ty in tile(y - ry)..=tile(y + ry) {
+                for tx in tile(x - rx)..=tile(x + rx) {
+                    self.stale[layer].insert(ty * across + tx);
+                }
+            }
+        }
+    }
+
+    /// Tiles across (and down) each map.
+    fn tiles_across(&self) -> u32 {
+        self.resolution.div_ceil(SUN_TILE)
+    }
+
+    /// Whether any map is still to be baked whole: at first, or after [`Self::invalidate`].
+    pub fn has_whole_work(&self) -> bool {
+        let total = self.tiles_across() * self.tiles_across();
+        self.progress.iter().any(|&p| p < total)
+    }
+
+    /// Whether any map is still to be baked, whole or in part.
     pub fn needs_baking(&self) -> bool {
-        self.progress.iter().any(|&p| p < self.resolution)
+        let total = self.tiles_across() * self.tiles_across();
+        self.progress.iter().any(|&p| p < total) || self.stale.iter().any(|s| !s.is_empty())
     }
 
     /// The light's directions baked, each towards it, by map.
@@ -2189,9 +2246,10 @@ impl SunBake {
         nearest_directions(&self.directions, toward_light)
     }
 
-    /// Bakes up to `texels` texels, recorded into `encoder`, against `scene`: first the maps the
-    /// light coming from `toward_light` needs that were never baked, then the rest in order of
-    /// nearness, those never baked before those baked before. Returns how many it baked.
+    /// Bakes up to `texels` texels (in whole tiles, at least one), recorded into `encoder`,
+    /// against `scene`: maps in order of how near their direction is to `toward_light`, those
+    /// never baked first; of each, the tiles something changed in, then the next of a whole
+    /// bake. Returns how many it baked.
     pub fn bake(
         &mut self,
         server: &WgpuGraphicsServer,
@@ -2208,30 +2266,50 @@ impl SunBake {
         order.sort_by_key(|&(i, _)| self.baked[i]);
         let device = &server.state.device;
         let cutouts = scene.cutout_entries(SUN_BAKE_CUTOUT_BINDING);
-        let row_texels = self.resolution as u64;
-        let mut left = texels.max(row_texels);
+        let tile_texels = (SUN_TILE * SUN_TILE) as u64;
+        let total = self.tiles_across() * self.tiles_across();
+        let mut left = (texels / tile_texels).max(1) as usize;
         let mut done = 0;
         for (layer, _) in order {
-            if left < row_texels {
+            if left == 0 {
                 break;
             }
-            let first_row = self.progress[layer];
-            if first_row >= self.resolution {
+            let mut list: Vec<u32> = Vec::new();
+            while list.len() < left {
+                match self.stale[layer].pop_first() {
+                    Some(tile) => list.push(tile),
+                    None => break,
+                }
+            }
+            while list.len() < left && self.progress[layer] < total {
+                list.push(self.progress[layer]);
+                self.progress[layer] += 1;
+                if self.progress[layer] == total {
+                    self.baked[layer] = true;
+                    self.rounds[layer] += 1;
+                }
+            }
+            if list.is_empty() {
                 continue;
             }
-            let rows = ((left / row_texels) as u32).min(self.resolution - first_row);
+            left -= list.len();
+            done += list.len() as u64 * tile_texels;
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
             struct Bake {
                 layer: u32,
-                first_row: u32,
-                rows: u32,
-                pad: u32,
+                tiles: u32,
+                pad: [u32; 2],
             }
             let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("SunBake"),
-                contents: bytemuck::bytes_of(&Bake { layer: layer as u32, first_row, rows, pad: 0 }),
+                contents: bytemuck::bytes_of(&Bake { layer: layer as u32, tiles: list.len() as u32, pad: [0; 2] }),
                 usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let tiles = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("SunBakeTiles"),
+                contents: bytemuck::cast_slice(&list),
+                usage: wgpu::BufferUsages::STORAGE,
             });
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("SunBake"),
@@ -2244,22 +2322,17 @@ impl SunBake {
                     cutouts[0].clone(),
                     cutouts[1].clone(),
                     cutouts[2].clone(),
+                    wgpu::BindGroupEntry { binding: SUN_BAKE_TILES_BINDING, resource: tiles.as_entire_binding() },
                 ],
             });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("SunBake"), timestamp_writes: None });
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups((self.resolution / 2).div_ceil(8), rows.div_ceil(8), 1);
+                // Two workgroups of 8 by 8 words a tile (sun_bake.wgsl's GROUPS_PER_TILE).
+                let groups = list.len() as u32 * 2;
+                pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535), 1);
             }
-            self.progress[layer] = first_row + rows;
-            if self.progress[layer] >= self.resolution {
-                self.baked[layer] = true;
-                self.rounds[layer] += 1;
-            }
-            let baked = rows as u64 * row_texels;
-            left -= baked;
-            done += baked;
         }
         done
     }
