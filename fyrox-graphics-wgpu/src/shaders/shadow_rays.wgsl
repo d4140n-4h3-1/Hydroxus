@@ -79,6 +79,10 @@ struct SunMap {
 };
 
 @group(0) @binding(0) var sceneGeometry: acceleration_structure;
+// What moves - plants bent by the wind near the eye - apart, built again every frame: rays are
+// traced through both. Copies only the sun's bake is to see are left out by the mask.
+@group(0) @binding(11) var movingGeometry: acceleration_structure;
+const SHADOW_RAY_MASK: u32 = 0x01u;
 @group(0) @binding(1) var sceneDepth: texture_depth_2d;
 @group(0) @binding(2) var depthSampler: sampler;
 @group(0) @binding(3) var<uniform> uniforms: Uniforms;
@@ -102,16 +106,23 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 // a cutout included - and through each pane of glass it crosses, as much as that glass lets
 // through.
 fn transmitted(origin: vec3f, direction: vec3f, reach: f32) -> vec3f {
+    let still = transmitted_through(origin, direction, reach, false);
+    if (all(still == vec3f(0.0))) {
+        return still;
+    }
+    return still * transmitted_through(origin, direction, reach, true);
+}
+
+// The same through the still copies, or the moving ones.
+fn transmitted_through(origin: vec3f, direction: vec3f, reach: f32, moving: bool) -> vec3f {
     const TERMINATE_ON_FIRST_HIT = 0x4u;
     var query: ray_query;
-    rayQueryInitialize(&query, sceneGeometry, RayDesc(
-        TERMINATE_ON_FIRST_HIT,
-        0xFFu,
-        0.001,
-        reach,
-        origin,
-        direction,
-    ));
+    let ray = RayDesc(TERMINATE_ON_FIRST_HIT, SHADOW_RAY_MASK, 0.001, reach, origin, direction);
+    if (moving) {
+        rayQueryInitialize(&query, movingGeometry, ray);
+    } else {
+        rayQueryInitialize(&query, sceneGeometry, ray);
+    }
     var through = vec3f(1.0);
     // Glass is only a candidate, never taken for the hit: the ray goes on through it. A cutout
     // is taken for the hit where it is solid.

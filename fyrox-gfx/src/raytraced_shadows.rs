@@ -99,7 +99,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use fyrox_graphics_wgpu::{
     raytracing::{
         BakedLookup, CutoutCorners, CutoutMask, RayTracedGeometry, RayTracedInstance, RayTracedMorph, RayTracedPoser, RayTracedScene,
-        ShadowRayLight, ShadowRayParameters, ShadowTracer, SunBake,
+        ShadowRayLight, ShadowRayParameters, ShadowTracer, SunBake, SEEN_BY_ALL, SEEN_BY_BAKE,
     },
     server::WgpuGraphicsServer,
 };
@@ -872,6 +872,10 @@ pub struct TracedLightShadows {
     /// fill again, and to tell whether anything has changed since.
     placed: Vec<Placed>,
     was_placed: Vec<Placed>,
+    /// This frame's twins (see `Contrib::twins`), and what the still copies were last placed
+    /// as: the still part of the scene traced is placed again only when that changes.
+    twins: Vec<Placed>,
+    still_key: Vec<(Shape, [f32; 12], u8)>,
     /// The meshes standing still, traced together, by where they are; and last frame's, to tell
     /// when one has come or gone.
     batches: FxHashMap<BatchKey, Batch>,
@@ -918,6 +922,9 @@ type BendJob = (Shape, u64, Vec<f32>, f32);
 struct Contrib {
     handle: Handle<Node>,
     placed: Vec<Placed>,
+    /// For each of its surfaces bent near the eye, its shape unbent, for the sun's bake alone:
+    /// the shadow rays see the bent copy instead.
+    twins: Vec<Placed>,
     fixed: Vec<Fixed>,
     position: Vector3<f32>,
     reaches: Vec<f32>,
@@ -992,6 +999,8 @@ impl TracedLightShadows {
             frame: 0,
             placed: Default::default(),
             was_placed: Default::default(),
+            twins: Default::default(),
+            still_key: Default::default(),
             batches: Default::default(),
             fixed: Default::default(),
             was_fixed: Default::default(),
@@ -1273,6 +1282,7 @@ impl LightShadowTracer for TracedLightShadows {
             let mut out = Contrib {
                 handle,
                 placed: Vec::new(),
+                twins: Vec::new(),
                 fixed: Vec::new(),
                 position: node.global_position(),
                 reaches: Vec::new(),
@@ -1353,6 +1363,7 @@ impl LightShadowTracer for TracedLightShadows {
                         }
                     }
                     out.placed.push((shape, instance_transform(&transform), handle, n, how));
+                    out.twins.push((Shape::Shared(surface.data().key(), how.into()), instance_transform(&transform), handle, n, how));
                     continue;
                 }
                 if surface.bones().is_empty() {
@@ -1402,9 +1413,12 @@ impl LightShadowTracer for TracedLightShadows {
         }
 
         // Everything kept, in the order of the graph's slots, as when every node was looked at.
+        let mut twins = std::mem::take(&mut self.twins);
+        twins.clear();
         for contrib in self.contribs.iter().flatten() {
             placed.extend_from_slice(&contrib.placed);
             fixed.extend_from_slice(&contrib.fixed);
+            twins.extend_from_slice(&contrib.twins);
         }
         // The bent geometry wanting bending most, this frame's budget of it below.
         let mut bend_jobs: Vec<BendJob> = self.bend_wanted.values().flatten().cloned().collect();
@@ -1467,7 +1481,7 @@ impl LightShadowTracer for TracedLightShadows {
         let mut built = 0;
         // Of them, geometry not of a bending plant's own: what the sun's baked maps see change.
         let mut built_still = 0;
-        for &(shape, _, handle, n, how) in placed.iter().filter(|_| !settled) {
+        for &(shape, _, handle, n, how) in placed.iter().chain(&twins).filter(|_| !settled) {
             let fresh = match self.geometry.get(&shape) {
                 None => true,
                 Some(had) => posed_vertices(&shape)
@@ -1534,7 +1548,7 @@ impl LightShadowTracer for TracedLightShadows {
         }
         // Only what is still there.
         if !same {
-            let there: FxHashSet<Shape> = placed.iter().map(|(shape, ..)| *shape).collect();
+            let there: FxHashSet<Shape> = placed.iter().chain(&twins).map(|(shape, ..)| *shape).collect();
             self.geometry.retain(|shape, _| there.contains(shape));
             // A pose is kept only with the geometry it was put into: built afresh, it is posed
             // afresh.
@@ -1617,32 +1631,53 @@ impl LightShadowTracer for TracedLightShadows {
         let scene_changed = !placed_alike || !fixed_same || built_still > 0;
         let placed = &self.was_placed;
 
+        // What stands still - the still meshes put together, copies of shared shapes, and the
+        // twins of what is bent near the eye, for the sun's bake alone - apart from what moves:
+        // bent and skinned copies, placed afresh every frame, while the rest only when it changes.
         let identity = instance_transform(&Matrix4::identity());
-        let batched = self.batches.iter().map(|(key, batch)| RayTracedInstance {
-            geometry: &batch.geometry,
-            transform: identity,
-            lets_through: key.lets_through(),
-        });
-        let instances: Vec<RayTracedInstance> = batched
-            .chain(placed.iter().filter_map(|(shape, transform, _, _, how)| {
-                let geometry = self.geometry.get(shape)?;
-                // Posed geometry built solid stays so even if its surface turns to glass.
-                let lets_through = match how {
-                    Blocks::Glass(through) if geometry.is_see_through() => *through,
-                    _ => [0.0; 3],
-                };
-                Some(RayTracedInstance {
-                    geometry,
-                    transform: *transform,
-                    lets_through,
-                })
-            }))
+        let mut still: Vec<RayTracedInstance> = self
+            .batches
+            .iter()
+            .map(|(key, batch)| RayTracedInstance {
+                geometry: &batch.geometry,
+                transform: identity,
+                lets_through: key.lets_through(),
+                mask: SEEN_BY_ALL,
+            })
             .collect();
-        let mut shared = self.scene.borrow_mut();
-        match shared.as_mut() {
-            Some(traced) => server.update_ray_traced_instances(traced, &instances)?,
-            None => *shared = server.build_ray_traced_instances(&instances)?,
+        let mut still_key: Vec<(Shape, [f32; 12], u8)> = Vec::with_capacity(placed.len() + twins.len());
+        let mut moving: Vec<RayTracedInstance> = Vec::new();
+        let twinned = twins.iter().map(|placement| (placement, SEEN_BY_BAKE));
+        for ((shape, transform, _, _, how), mask) in placed.iter().map(|placement| (placement, SEEN_BY_ALL)).chain(twinned) {
+            let Some(geometry) = self.geometry.get(shape) else {
+                continue;
+            };
+            // Posed geometry built solid stays so even if its surface turns to glass.
+            let lets_through = match how {
+                Blocks::Glass(through) if geometry.is_see_through() => *through,
+                _ => [0.0; 3],
+            };
+            let instance = RayTracedInstance { geometry, transform: *transform, lets_through, mask };
+            if matches!(shape, Shape::Posed(..)) {
+                moving.push(instance);
+            } else {
+                still.push(instance);
+                still_key.push((*shape, *transform, mask));
+            }
         }
+        let mut shared = self.scene.borrow_mut();
+        let still_changed = shared.is_none() || !fixed_same || still_key != self.still_key;
+        self.still_key = still_key;
+        match shared.as_mut() {
+            Some(traced) => server.update_ray_traced_scene_split(traced, still_changed.then_some(still.as_slice()), &moving)?,
+            None => {
+                *shared = server.build_ray_traced_instances(&still)?;
+                if let Some(traced) = shared.as_mut() {
+                    server.update_ray_traced_scene_split(traced, None, &moving)?;
+                }
+            }
+        }
+        let copies = still.len() + moving.len();
         if built > 0 || rebuilt > 0 {
             if let Some(traced) = shared.as_ref() {
                 Log::info(format!(
@@ -1651,13 +1686,14 @@ impl LightShadowTracer for TracedLightShadows {
                     self.geometry.len(),
                     self.batches.len(),
                     rebuilt,
-                    instances.len(),
+                    copies,
                     traced.triangle_count()
                 ));
             }
         }
 
         drop(shared);
+        self.twins = twins;
         if self.tracer.is_none() {
             self.tracer = server.create_shadow_tracer();
         }

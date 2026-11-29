@@ -93,6 +93,7 @@ impl CutoutMask {
 
 /// What a cutout keeps for the shader: the texture coordinates of each of its triangles'
 /// corners, and its mask.
+#[derive(Clone)]
 struct Cutout {
     corners: CutoutCorners,
     mask: Arc<CutoutMask>,
@@ -191,7 +192,19 @@ pub struct RayTracedInstance<'a> {
     /// 1, where a ray crosses it. Solid geometry, and cutouts, let nothing through whatever this
     /// says.
     pub lets_through: [f32; 3],
+    /// Which rays see it, by their masks: [`SEEN_BY_ALL`], or [`SEEN_BY_BAKE`] for a copy only
+    /// the sun's bake is to see - a plant's unbent shape while its bent copy, placed among the
+    /// moving ones, is what the shadow rays see.
+    pub mask: u8,
 }
+
+/// [`RayTracedInstance::mask`] for what every ray sees.
+pub const SEEN_BY_ALL: u8 = 0xFF;
+/// [`RayTracedInstance::mask`] for what only the sun's bake sees (see [`SunBake`]): the shadow
+/// rays trace with [`SHADOW_RAY_MASK`], which leaves it out.
+pub const SEEN_BY_BAKE: u8 = 0x02;
+/// The mask the shadow rays trace with.
+pub const SHADOW_RAY_MASK: u8 = 0x01;
 
 /// The bit of an instance's custom data that marks a cutout; the bits below it say which of the
 /// scene's cutouts it is. Without it, the custom data is the light glass lets through.
@@ -365,6 +378,17 @@ pub struct RayTracedScene {
     cutouts: CutoutBuffers,
     /// For a scene built from triangles alone, the geometry it holds.
     _geometry: Option<RayTracedGeometry>,
+    /// What moves, apart (see [`WgpuGraphicsServer::update_ray_traced_scene_split`]): a second
+    /// structure, built again every time while the first is built only when it changes; room
+    /// for so many copies, and how many it was last given.
+    pub(crate) moving: wgpu::Tlas,
+    moving_capacity: u32,
+    moving_used: u32,
+    /// The still copies' cutouts, in the order their records were handed out, and the record
+    /// each one's key has: kept while they stay the same, the moving copies' records after them.
+    still_cutouts: Vec<Cutout>,
+    still_records: HashMap<(usize, usize), u32>,
+    still_triangles: u32,
 }
 
 impl RayTracedScene {
@@ -912,6 +936,7 @@ impl WgpuGraphicsServer {
             geometry: &geometry,
             transform: IDENTITY_TRANSFORM,
             lets_through: [0.0; 3],
+            mask: SEEN_BY_ALL,
         };
         let Some(mut scene) = self.build_ray_traced_instances(&[instance])? else {
             return Ok(None);
@@ -1124,6 +1149,12 @@ impl WgpuGraphicsServer {
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
+        let moving = self.state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("RayTracedSceneMoving"),
+            max_instances: 1,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
         let mut scene = RayTracedScene {
             tlas,
             capacity,
@@ -1131,8 +1162,14 @@ impl WgpuGraphicsServer {
             triangle_count: 0,
             cutouts: CutoutBuffers::new(&self.state.device, &[]),
             _geometry: None,
+            moving,
+            moving_capacity: 1,
+            moving_used: 0,
+            still_cutouts: Vec::new(),
+            still_records: HashMap::new(),
+            still_triangles: 0,
         };
-        self.update_ray_traced_instances(&mut scene, instances)?;
+        self.update_ray_traced_scene_split(&mut scene, Some(instances), &[])?;
         Ok(Some(scene))
     }
 
@@ -1144,37 +1181,77 @@ impl WgpuGraphicsServer {
         scene: &mut RayTracedScene,
         instances: &[RayTracedInstance],
     ) -> Result<(), FrameworkError> {
-        // Every slot there is room for is gone through each time the scene is built, used or
-        // not, so room for many more than are placed is given back.
-        let wanted = (instances.len() as u32).max(1).next_power_of_two();
-        if instances.len() as u32 > scene.capacity || scene.capacity >= wanted * 4 {
-            scene.tlas = self.state.device.create_tlas(&wgpu::CreateTlasDescriptor {
-                label: Some("RayTracedScene"),
-                max_instances: wanted,
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            });
-            scene.capacity = wanted;
-            scene.used = 0;
-        }
+        self.update_ray_traced_scene_split(scene, Some(instances), &[])
+    }
+
+    /// As [`Self::update_ray_traced_instances`], what stands still apart from what moves: the
+    /// still copies are placed again only when given (`still` [`None`] leaves them as they
+    /// were), the moving ones every time, into a second, small structure of their own. A forest
+    /// whose nearest plants sway every frame then builds a few hundred copies a frame, not every
+    /// tree's. The shadow rays trace both; the sun's bake ([`SunBake`]) the still copies alone.
+    pub fn update_ray_traced_scene_split(
+        &self,
+        scene: &mut RayTracedScene,
+        still: Option<&[RayTracedInstance]>,
+        moving: &[RayTracedInstance],
+    ) -> Result<(), FrameworkError> {
+        let device = &self.state.device;
         // Each cutout placed gets a record for the shaders, in the order they first come - one
-        // for all the geometry sharing its corners and mask (see [`Cutout::key`]); the records
+        // for all the geometry sharing its corners and mask (see [`Cutout::key`]): the still
+        // copies' first, kept while they stay the same, then the moving copies'. The records
         // are only written again when which cutouts there are changes.
-        let mut cutouts: Vec<&Cutout> = Vec::new();
-        let mut records: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut custom_data: Vec<u32> = Vec::with_capacity(instances.len());
-        for instance in instances {
-            custom_data.push(match &instance.geometry.cutout {
+        let custom = |instance: &RayTracedInstance, cutouts: &mut Vec<Cutout>, records: &mut HashMap<(usize, usize), u32>| {
+            match &instance.geometry.cutout {
                 Some(cutout) => {
                     let record = *records.entry(cutout.key()).or_insert_with(|| {
-                        cutouts.push(cutout);
+                        cutouts.push(cutout.clone());
                         cutouts.len() as u32 - 1
                     });
                     CUTOUT_BIT | record
                 }
                 None => lets_through_bits(instance.lets_through),
-            });
+            }
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("BuildRayTracedScene") });
+        if let Some(instances) = still {
+            // Every slot there is room for is gone through each time the scene is built, used
+            // or not, so room for many more than are placed is given back.
+            let wanted = (instances.len() as u32).max(1).next_power_of_two();
+            if instances.len() as u32 > scene.capacity || scene.capacity >= wanted * 4 {
+                scene.tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some("RayTracedScene"),
+                    max_instances: wanted,
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                });
+                scene.capacity = wanted;
+                scene.used = 0;
+            }
+            let mut cutouts = Vec::new();
+            let mut records = HashMap::new();
+            let custom_data: Vec<u32> = instances.iter().map(|i| custom(i, &mut cutouts, &mut records)).collect();
+            // Only the slots given copies now or last time; those past them are empty already.
+            let end = (instances.len() as u32).max(scene.used) as usize;
+            scene.used = instances.len() as u32;
+            let slots = scene
+                .tlas
+                .get_mut_slice(0..end)
+                .ok_or_else(|| FrameworkError::Custom("ray traced scene instances".into()))?;
+            for (slot, instance) in slots.iter_mut().zip(instances.iter().zip(&custom_data).map(Some).chain(std::iter::repeat(None))) {
+                *slot = instance.map(|(instance, &custom_data)| {
+                    wgpu::TlasInstance::new(&instance.geometry.blas, instance.transform, custom_data, instance.mask)
+                });
+            }
+            scene.still_cutouts = cutouts;
+            scene.still_records = records;
+            scene.still_triangles = instances.iter().map(|instance| instance.geometry.triangle_count).sum();
+            encoder.build_acceleration_structures(std::iter::empty(), [&scene.tlas]);
         }
+
+        // The moving copies, every time.
+        let mut cutouts = scene.still_cutouts.clone();
+        let mut records = scene.still_records.clone();
+        let custom_data: Vec<u32> = moving.iter().map(|i| custom(i, &mut cutouts, &mut records)).collect();
         if cutouts.len() >= CUTOUT_BIT as usize {
             return Err(FrameworkError::Custom(format!(
                 "{} cutouts in one ray traced scene; at most {} fit",
@@ -1184,38 +1261,33 @@ impl WgpuGraphicsServer {
         }
         let keys: Vec<(usize, usize)> = cutouts.iter().map(|cutout| cutout.key()).collect();
         if keys != scene.cutouts.keys {
-            scene.cutouts = CutoutBuffers::new(&self.state.device, &cutouts);
+            let borrowed: Vec<&Cutout> = cutouts.iter().collect();
+            scene.cutouts = CutoutBuffers::new(device, &borrowed);
         }
-
-        // Only the slots given copies now or last time; those past them are empty already.
-        let end = (instances.len() as u32).max(scene.used) as usize;
-        scene.used = instances.len() as u32;
+        let wanted = (moving.len() as u32).max(1).next_power_of_two();
+        if moving.len() as u32 > scene.moving_capacity || scene.moving_capacity >= wanted * 4 {
+            scene.moving = device.create_tlas(&wgpu::CreateTlasDescriptor {
+                label: Some("RayTracedSceneMoving"),
+                max_instances: wanted,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            });
+            scene.moving_capacity = wanted;
+            scene.moving_used = 0;
+        }
+        let end = (moving.len() as u32).max(scene.moving_used) as usize;
+        scene.moving_used = moving.len() as u32;
         let slots = scene
-            .tlas
+            .moving
             .get_mut_slice(0..end)
-            .ok_or_else(|| FrameworkError::Custom("ray traced scene instances".into()))?;
-        for (slot, instance) in slots.iter_mut().zip(
-            instances
-                .iter()
-                .zip(&custom_data)
-                .map(Some)
-                .chain(std::iter::repeat(None)),
-        ) {
+            .ok_or_else(|| FrameworkError::Custom("ray traced scene moving instances".into()))?;
+        for (slot, instance) in slots.iter_mut().zip(moving.iter().zip(&custom_data).map(Some).chain(std::iter::repeat(None))) {
             *slot = instance.map(|(instance, &custom_data)| {
-                wgpu::TlasInstance::new(&instance.geometry.blas, instance.transform, custom_data, 0xff)
+                wgpu::TlasInstance::new(&instance.geometry.blas, instance.transform, custom_data, instance.mask)
             });
         }
-        scene.triangle_count = instances
-            .iter()
-            .map(|instance| instance.geometry.triangle_count)
-            .sum();
-        let mut encoder = self
-            .state
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("BuildRayTracedScene"),
-            });
-        encoder.build_acceleration_structures(std::iter::empty(), [&scene.tlas]);
+        scene.triangle_count = scene.still_triangles + moving.iter().map(|instance| instance.geometry.triangle_count).sum::<u32>();
+        encoder.build_acceleration_structures(std::iter::empty(), [&scene.moving]);
         self.state.queue.submit([encoder.finish()]);
         Ok(())
     }
@@ -1271,6 +1343,12 @@ impl WgpuGraphicsServer {
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
                     count: None,
                 },
             ],
@@ -1683,6 +1761,7 @@ impl ShadowTracer {
                 },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(bake_view) },
                 wgpu::BindGroupEntry { binding: 10, resource: bake_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: scene.moving.as_binding() },
             ],
         });
 
