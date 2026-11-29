@@ -1899,11 +1899,24 @@ pub struct SunBake {
     /// been baked whole, this round or before.
     progress: Vec<u32>,
     baked: Vec<bool>,
+    /// How many times each map has been baked whole: what is lit by a map is lit again when its
+    /// count changes.
+    rounds: Vec<u64>,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
     params: Option<wgpu::Buffer>,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+}
+
+impl std::fmt::Debug for SunBake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SunBake")
+            .field("resolution", &self.resolution)
+            .field("directions", &self.directions.len())
+            .field("baked", &self.baked.iter().filter(|&&b| b).count())
+            .finish()
+    }
 }
 
 impl SunBake {
@@ -1987,6 +2000,7 @@ impl SunBake {
             maps: Vec::new(),
             progress: Vec::new(),
             baked: Vec::new(),
+            rounds: Vec::new(),
             texture: None,
             view: None,
             params: None,
@@ -2003,6 +2017,7 @@ impl SunBake {
         self.maps = directions.iter().map(|&d| GpuSunMap::of(d, self.min, self.max, self.resolution)).collect();
         self.progress = vec![0; directions.len()];
         self.baked = vec![false; directions.len()];
+        self.rounds = vec![0; directions.len()];
         let layers = directions.len().max(1) as u32;
         let fits = self.texture.as_ref().is_some_and(|t| t.depth_or_array_layers() == layers);
         if !fits {
@@ -2038,6 +2053,27 @@ impl SunBake {
     /// Whether any map is still to be baked this round.
     pub fn needs_baking(&self) -> bool {
         self.progress.iter().any(|&p| p < self.resolution)
+    }
+
+    /// The light's directions baked, each towards it, by map.
+    pub fn directions(&self) -> &[[f32; 3]] {
+        &self.directions
+    }
+
+    /// Whether map `layer` has been baked whole.
+    pub fn is_baked(&self, layer: usize) -> bool {
+        self.baked.get(layer).copied().unwrap_or(false)
+    }
+
+    /// How many times map `layer` has been baked whole.
+    pub fn rounds(&self, layer: usize) -> u64 {
+        self.rounds.get(layer).copied().unwrap_or(0)
+    }
+
+    /// The maps, as `shaders/shadow_rays.wgsl` reads them (`sunMapTexels`: two texels a word, a
+    /// layer each; `sunMaps`: where each looks from), for other passes to shadow by them.
+    pub fn maps(&self) -> Option<(&wgpu::TextureView, &wgpu::Buffer)> {
+        Some((self.view.as_ref()?, self.params.as_ref()?))
     }
 
     /// How many bytes the maps take on the GPU.
@@ -2115,6 +2151,7 @@ impl SunBake {
             self.progress[layer] = first_row + rows;
             if self.progress[layer] >= self.resolution {
                 self.baked[layer] = true;
+                self.rounds[layer] += 1;
             }
             let baked = rows as u64 * row_texels;
             left -= baked;

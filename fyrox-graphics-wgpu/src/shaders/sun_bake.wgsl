@@ -25,6 +25,10 @@ struct SunMap {
     scale: vec4f,
 };
 
+// How many cutout triangles a ray asks about, at most: past them, the next stops it. Light
+// hardly gets through so many layers of leaves.
+const MOST_CUTOUTS: u32 = 32u;
+
 struct Bake {
     layer: u32,
     firstRow: u32,
@@ -42,12 +46,18 @@ struct Bake {
 fn first_solid(origin: vec3f, direction: vec3f, reach: f32) -> u32 {
     var query: ray_query;
     rayQueryInitialize(&query, sceneGeometry, RayDesc(0u, 0xFFu, 0.0, reach, origin, direction));
+    var cutouts = 0u;
     while (rayQueryProceed(&query)) {
         let candidate = rayQueryGetCandidateIntersection(&query);
         let data = candidate.instance_custom_data;
-        // Glass lets the light through; a cutout stops it where it is solid.
-        if ((data & CUTOUT_BIT) != 0u && cutout_blocks(data, candidate.primitive_index, candidate.barycentrics)) {
-            rayQueryConfirmIntersection(&query);
+        // Glass lets the light through; a cutout stops it where it is solid - or, past
+        // MOST_CUTOUTS of them, wherever: a low sun's ray across a forest crosses crown after
+        // crown, and asked about every card, a row of such rays took tens of milliseconds.
+        if ((data & CUTOUT_BIT) != 0u) {
+            cutouts++;
+            if (cutouts > MOST_CUTOUTS || cutout_blocks(data, candidate.primitive_index, candidate.barycentrics)) {
+                rayQueryConfirmIntersection(&query);
+            }
         }
     }
     let hit = rayQueryGetCommittedIntersection(&query);

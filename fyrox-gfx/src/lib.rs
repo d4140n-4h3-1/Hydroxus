@@ -198,6 +198,11 @@ pub struct GraphicsEffects {
     #[visit(skip)]
     #[reflect(hidden)]
     baked_sun: Option<BakedSun>,
+    /// The sun's baked maps, made by the shadows, for Candelite to bake its light by too.
+    #[cfg(feature = "raytracing")]
+    #[visit(skip)]
+    #[reflect(hidden)]
+    sun_bake: raytraced_shadows::SharedSunBake,
     /// Grass, if wanted (see [`Self::with_grass`]), and the field it grows on, for the game.
     #[cfg(feature = "raytracing")]
     #[visit(skip)]
@@ -268,6 +273,8 @@ impl Default for GraphicsEffects {
             half_resolution_switch: Switch::default(),
             #[cfg(feature = "raytracing")]
             baked_sun: None,
+            #[cfg(feature = "raytracing")]
+            sun_bake: Default::default(),
             #[cfg(feature = "raytracing")]
             grass: None,
             #[cfg(feature = "raytracing")]
@@ -578,6 +585,7 @@ impl Plugin for GraphicsEffects {
                             self.half_resolution_switch.clone(),
                             temporal,
                             self.baked_sun.clone(),
+                            self.sun_bake.clone(),
                         ),
                     )));
                 }
@@ -667,6 +675,10 @@ impl Plugin for GraphicsEffects {
                     graphics_context.renderer.set_indirect_specular(Some(specular.clone()));
                     pass.light_with_candelite(indirect, specular);
                     pass.set_candelite_strength(self.candelite_strength);
+                    // With the sun baked, Candelite's light is baked over the same box.
+                    if let (Some(baked), true) = (&self.baked_sun, self.ray_traced_shadows.is_some()) {
+                        pass.bake_candelite_light(self.sun_bake.clone(), baked.min, baked.max);
+                    }
                     pass.follow_candelite_switch(self.candelite_switch.clone());
                 }
                 let pass = Rc::new(RefCell::new(pass));

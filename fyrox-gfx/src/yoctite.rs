@@ -70,7 +70,7 @@ use fyrox::{
         Scene,
     },
 };
-use candelite::{self, Bounds, Lamp, ProbeFrame, RadianceCache, Reflections, ScreenProbes, SurfaceCache, SurfaceLight, SurfaceView, Sunlight, TraceScene, ViewShows};
+use candelite::{self, BakedLight, Bounds, Lamp, ProbeFrame, RadianceCache, Reflections, ScreenProbes, SurfaceCache, SurfaceLight, SurfaceView, Sunlight, TraceScene, ViewShows};
 use fyrox_graphics_wgpu::{server::WgpuGraphicsServer, texture::WgpuTexture};
 use yoctite_wgpu::{
     resolve_materials, Capture, ClusterView, CullParameters, Culler, GBufferDrawer, GeometryPool,
@@ -439,9 +439,27 @@ struct Candelite {
     /// The meshes traced as cutouts, and their materials' keys: given new masks when their
     /// materials' textures are swapped.
     cutouts: FxHashMap<MeshId, u64>,
+    /// Its light baked, if wanted; the sun's directions it was baked for, the sun's maps' rounds
+    /// it was baked from (summed), and how many probes it bakes a frame.
+    baked: Option<BakedLight>,
+    baked_directions: Vec<[f32; 3]>,
+    baked_rounds: u64,
+    baked_probes: u32,
+    /// The trace scene's builds as last seen, how many frames it has gone unbuilt since, and the
+    /// build the light was last baked against.
+    scene_builds: u64,
+    scene_quiet: u32,
+    baked_builds: u64,
 }
 
 /// About how long lighting Candelite's cards may take on the GPU a frame, in milliseconds: its
+/// About how long baking Candelite's light may take on the GPU a frame, in milliseconds, once it
+/// has been baked whole; and before, while the frame is lit as before meanwhile.
+const BAKED_LIGHT_MS: f32 = 1.0;
+const BAKED_LIGHT_CATCH_UP_MS: f32 = 6.0;
+/// How many frames Candelite's trace scene has to go unchanged for its light to be baked.
+const SCENE_SETTLED_FRAMES: u32 = 60;
+
 /// budget of texels is steered towards it.
 const CARDS_LIT_MS: f32 = 2.5;
 /// The fewest texels Candelite's cards are lit a frame, however long they take: new cards still
@@ -485,6 +503,9 @@ pub struct YoctitePass {
     yoctite_on: bool,
     candelite_switch: Option<crate::Switch>,
     candelite_on: bool,
+    /// The sun's baked maps and the box they cover, if Candelite's light is baked too (see
+    /// [`Self::bake_candelite_light`]).
+    baked_light: Option<(crate::raytraced_shadows::SharedSunBake, [f32; 3], [f32; 3])>,
 }
 
 impl YoctitePass {
@@ -509,6 +530,7 @@ impl YoctitePass {
             yoctite_on: true,
             candelite_switch: None,
             candelite_on: true,
+            baked_light: None,
         }
     }
 
@@ -590,6 +612,14 @@ impl YoctitePass {
     pub fn light_with_candelite(&mut self, indirect: fyrox::renderer::IndirectDiffuse, specular: fyrox::renderer::IndirectSpecular) {
         self.candelite = true;
         self.indirect = Some((indirect, specular));
+    }
+
+    /// With [`Self::light_with_candelite`], bakes Candelite's light over the box from `min` to
+    /// `max` once the sun's maps `sun_bake` are baked (see `candelite::BakedLight`), and lights
+    /// the frame from it in place of the cards' lighting, the radiance cache, the screen probes
+    /// and the reflections; until it is baked, they light it as before.
+    pub(crate) fn bake_candelite_light(&mut self, sun_bake: crate::raytraced_shadows::SharedSunBake, min: [f32; 3], max: [f32; 3]) {
+        self.baked_light = Some((sun_bake, min, max));
     }
 
     /// Multiplies the light between surfaces Candelite gives the renderer by `strength` (1, as
@@ -891,6 +921,13 @@ impl SceneMeshes {
                 full_reported: false,
                 masks: Default::default(),
                 cutouts: Default::default(),
+                baked: None,
+                baked_directions: Vec::new(),
+                baked_rounds: 0,
+                baked_probes: 512,
+                scene_builds: 0,
+                scene_quiet: 0,
+                baked_builds: 0,
             });
         }
         let Self {
@@ -1450,7 +1487,7 @@ impl SceneRenderPass for YoctitePass {
             *server.frame_encoder.borrow_mut() = Some(encoder);
             // The light between surfaces, for the renderer to light the frame with.
             if let Some((indirect, specular)) = &self.indirect {
-                if let Err(err) = gather(server, candelite, pool, &ctx, indirect, specular, self.candelite_strength) {
+                if let Err(err) = gather(server, candelite, pool, &ctx, indirect, specular, self.candelite_strength, self.baked_light.as_ref()) {
                     Log::err(format!("Candelite could not light the frame: {err:?}"));
                     candelite_failed = true;
                 }
@@ -1754,6 +1791,7 @@ fn gather(
     indirect: &fyrox::renderer::IndirectDiffuse,
     specular: &fyrox::renderer::IndirectSpecular,
     strength: f32,
+    baked_light: Option<&(crate::raytraced_shadows::SharedSunBake, [f32; 3], [f32; 3])>,
 ) -> Result<(), FrameworkError> {
     let device = &server.state.device;
     let (Some(light), Some(depth_attachment)) = (candelite.light.as_mut(), ctx.framebuffer.depth_attachment()) else {
@@ -1817,6 +1855,91 @@ fn gather(
     let eye: [f32; 3] = position.translation.into();
     // Timed apart, as GPU marks: the cards lit, the radiance cache, the screen probes.
     server.gpu_mark_in(&mut encoder, "G-buffer: custom passes (Yoctite)");
+    let columns = |m: &Matrix4<f32>| {
+        let mut out = [[0.0f32; 4]; 4];
+        for (column, values) in m.column_iter().zip(out.iter_mut()) {
+            values.copy_from_slice(column.as_slice());
+        }
+        out
+    };
+
+    // The light baked, once it is: one pass in place of the rest. Baked a share a frame meanwhile
+    // - and again, used as it was, when the sun's maps it bounces light by are baked again.
+    if let Some((shared, min, max)) = baked_light {
+        let maps = shared.borrow();
+        if let Some(sun) = maps.as_ref() {
+            if candelite.baked.is_none() {
+                candelite.baked = BakedLight::new(device, *min, *max, candelite::BAKED_SPACING);
+            }
+            if let Some(baked) = candelite.baked.as_mut() {
+                let directions = sun.directions();
+                if directions != candelite.baked_directions.as_slice() {
+                    candelite.baked_directions = directions.to_vec();
+                    // Every so many of the sun's directions, at most BAKED_MOST_BOUNCES.
+                    let step = directions.len().div_ceil(candelite::BAKED_MOST_BOUNCES).max(1);
+                    let layers: Vec<u32> = (0..directions.len()).step_by(step).map(|i| i as u32).collect();
+                    let kept: Vec<[f32; 3]> = layers.iter().map(|&i| directions[i as usize]).collect();
+                    baked.set_bounces(device, &layers, &kept);
+                    candelite.baked_rounds = 0;
+                    if !kept.is_empty() {
+                        Log::info(format!(
+                            "Candelite bakes its light: {} probes, the sun's bounced light from {} of its directions, {:.0} MB",
+                            baked.probes(),
+                            kept.len(),
+                            baked.bytes() as f64 / 1048576.0
+                        ));
+                    }
+                }
+                // Baked only against a scene that has stood still a while: one still filling as the
+                // game loads - or as plants stream in round a walker - would leave the light baked
+                // through whatever was not there yet.
+                let builds = candelite.scene.builds();
+                if builds != candelite.scene_builds {
+                    candelite.scene_builds = builds;
+                    candelite.scene_quiet = 0;
+                } else {
+                    candelite.scene_quiet = candelite.scene_quiet.saturating_add(1);
+                }
+                let settled = candelite.scene_quiet >= SCENE_SETTLED_FRAMES;
+                let layers = baked.bounce_layers().to_vec();
+                let maps_ready = !layers.is_empty() && layers.iter().all(|&l| sun.is_baked(l as usize));
+                let rounds: u64 = layers.iter().map(|&l| sun.rounds(l as usize)).sum();
+                let stale = rounds != candelite.baked_rounds || builds != candelite.baked_builds;
+                if maps_ready && settled && stale && !baked.is_baking() {
+                    baked.restart();
+                }
+                if maps_ready && settled && baked.is_baking() {
+                    candelite.baked_rounds = rounds;
+                    candelite.baked_builds = builds;
+                    let target = if baked.is_ready() { BAKED_LIGHT_MS } else { BAKED_LIGHT_CATCH_UP_MS };
+                    if let Some(ms) = server.gpu_latest("Candelite: light baked").filter(|&ms| ms > 0.01) {
+                        let scale = (target / ms).sqrt().clamp(0.5, 2.0);
+                        candelite.baked_probes = ((candelite.baked_probes as f32 * scale) as u32).clamp(16, 1 << 16);
+                    }
+                    if let Some(sun_maps) = sun.maps() {
+                        baked.bake(device, &mut encoder, &mut candelite.scene, pool, &mut candelite.cache, light, sun_maps, candelite.baked_probes);
+                    }
+                    server.gpu_mark_in(&mut encoder, "Candelite: light baked");
+                }
+                if baked.is_ready() {
+                    let frame = ProbeFrame {
+                        depth: depth.wgpu_texture(),
+                        normal: normal.wgpu_texture(),
+                        material: material.wgpu_texture(),
+                        view_projection: columns(&position.view_projection_matrix),
+                        inverse_view_projection: columns(&inverse),
+                        target: wgpu_target.wgpu_texture(),
+                    };
+                    baked.gather(device, &mut encoder, &frame, &sunlight, strength, wgpu_reflected.wgpu_texture());
+                    server.gpu_mark_in(&mut encoder, "Candelite: baked light");
+                    *server.frame_encoder.borrow_mut() = Some(encoder);
+                    indirect.borrow_mut().insert(ctx.scene_handle, target);
+                    specular.borrow_mut().insert(ctx.scene_handle, reflected);
+                    return Ok(());
+                }
+            }
+        }
+    }
     // The cards' lighting kept near CARDS_LIT_MS of GPU time: its texels' rays cost ten times as
     // much among crowns as over open ground, and walking into a wood with a fixed budget stalled
     // frames. Steered from the latest frame timed (a frame or two behind), a quarter of the way a
@@ -1835,13 +1958,6 @@ fn gather(
     server.gpu_mark_in(&mut encoder, "Candelite: cards lit");
     radiance.update(device, &mut encoder, &mut candelite.scene, pool, &mut candelite.cache, light, eye, &sunlight);
     server.gpu_mark_in(&mut encoder, "Candelite: radiance cache");
-    let columns = |m: &Matrix4<f32>| {
-        let mut out = [[0.0f32; 4]; 4];
-        for (column, values) in m.column_iter().zip(out.iter_mut()) {
-            values.copy_from_slice(column.as_slice());
-        }
-        out
-    };
     let frame = ProbeFrame {
         depth: depth.wgpu_texture(),
         normal: normal.wgpu_texture(),

@@ -495,6 +495,10 @@ impl SunPath {
     }
 }
 
+/// The sun's baked maps, shared between the shadows that bake them and Candelite, which bounces
+/// the sun's light by them.
+pub(crate) type SharedSunBake = Rc<RefCell<Option<SunBake>>>;
+
 /// About how long baking the sun's maps may take on the GPU a frame, in milliseconds, once the
 /// two the light needs are baked; and while they are not, and its shadows are traced meanwhile.
 const BAKE_MS: f32 = 1.0;
@@ -838,7 +842,7 @@ pub struct TracedLightShadows {
     settings: RayTracedShadows,
     /// The sun's shadows baked, if wanted, and the maps once made: see [`BakedSun`].
     baked: Option<BakedSun>,
-    bake: Option<SunBake>,
+    bake: SharedSunBake,
     /// The path the maps were last given ([`SunPath`]'s count), how many texels a frame they are
     /// baked at, and whether any were baked last frame (to steer that by).
     bake_path: u64,
@@ -967,12 +971,13 @@ impl TracedLightShadows {
         half_resolution: crate::Switch,
         turn_over_frames: bool,
         baked: Option<BakedSun>,
+        bake: SharedSunBake,
     ) -> Self {
         Self {
             settings,
             bake_path: baked.as_ref().map_or(0, |b| b.path.generation().wrapping_sub(1)),
             baked,
-            bake: None,
+            bake,
             bake_texels: 1 << 18,
             baked_last: false,
             sun: Handle::NONE,
@@ -1032,10 +1037,11 @@ impl TracedLightShadows {
         let Some(scene) = shared.as_ref() else {
             return;
         };
-        if self.bake.is_none() {
-            self.bake = SunBake::new(server, min, max, resolution);
+        let mut slot = self.bake.borrow_mut();
+        if slot.is_none() {
+            *slot = SunBake::new(server, min, max, resolution);
         }
-        let Some(bake) = self.bake.as_mut() else {
+        let Some(bake) = slot.as_mut() else {
             return;
         };
         if generation != self.bake_path {
@@ -1459,6 +1465,8 @@ impl LightShadowTracer for TracedLightShadows {
         // number.
         let posed_vertices = |shape: &Shape| posed.get(shape);
         let mut built = 0;
+        // Of them, geometry not of a bending plant's own: what the sun's baked maps see change.
+        let mut built_still = 0;
         for &(shape, _, handle, n, how) in placed.iter().filter(|_| !settled) {
             let fresh = match self.geometry.get(&shape) {
                 None => true,
@@ -1519,6 +1527,9 @@ impl LightShadowTracer for TracedLightShadows {
                 }
                 self.geometry.insert(shape, geometry);
                 built += 1;
+                if !matches!(shape, Shape::Posed(..)) {
+                    built_still += 1;
+                }
             }
         }
         // Only what is still there.
@@ -1599,8 +1610,11 @@ impl LightShadowTracer for TracedLightShadows {
             self.bake_step(server, graph, false);
             return Ok(());
         }
-        // Moved, come, gone or cut out afresh - not merely bent - the baked maps are out of date.
-        let scene_changed = !same || !fixed_same || built > 0;
+        // Moved, come, gone or cut out afresh - not merely bent, nor given geometry of its own to
+        // bend - the baked maps are out of date.
+        let placed_alike = self.placed.len() == self.was_placed.len()
+            && self.placed.iter().zip(&self.was_placed).all(|(a, b)| a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4);
+        let scene_changed = !placed_alike || !fixed_same || built_still > 0;
         let placed = &self.was_placed;
 
         let identity = instance_transform(&Matrix4::identity());
@@ -1705,7 +1719,8 @@ impl LightShadowTracer for TracedLightShadows {
         });
 
         // The sun from its baked maps, where both it needs are baked.
-        let lookup = match (&light, self.bake.as_ref(), self.baked.as_ref()) {
+        let shared_bake = self.bake.borrow();
+        let lookup = match (&light, shared_bake.as_ref(), self.baked.as_ref()) {
             (ShadowRayLight::Directional { direction, .. }, Some(bake), Some(baked)) => bake
                 .pick([-direction[0], -direction[1], -direction[2]])
                 .map(|(layers, weight)| (bake, BakedLookup { layers, weight, near: baked.near, band: baked.band })),
