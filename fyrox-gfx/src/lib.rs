@@ -106,6 +106,21 @@ impl Switch {
     }
 }
 
+/// What the game is told of an effect it cannot switch for itself: whether it is running, as of
+/// the last frame drawn. Off until it is known to run. Shared like [`Switch`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status(Rc<Cell<bool>>);
+
+impl Status {
+    pub(crate) fn set(&self, on: bool) {
+        self.0.set(on);
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.0.get()
+    }
+}
+
 /// The switch for shadows - see [`GraphicsEffects::shadow_switch`].
 pub type ShadowSwitch = Switch;
 
@@ -235,6 +250,10 @@ pub struct GraphicsEffects {
     #[visit(skip)]
     #[reflect(hidden)]
     candelite_switch: Switch,
+    /// Whether Yoctite is drawing the scene: see [`Self::yoctite_drawing`].
+    #[visit(skip)]
+    #[reflect(hidden)]
+    yoctite_drawing: Status,
 }
 
 impl Default for GraphicsEffects {
@@ -285,6 +304,7 @@ impl Default for GraphicsEffects {
             distance_blur_switch: Switch::default(),
             yoctite_switch: Switch::default(),
             candelite_switch: Switch::default(),
+            yoctite_drawing: Status::default(),
         }
     }
 }
@@ -348,6 +368,14 @@ impl GraphicsEffects {
     /// nothing.
     pub fn yoctite_switch(&self) -> Switch {
         self.yoctite_switch.clone()
+    }
+
+    /// Whether Yoctite is drawing the scene in place of the renderer, as of the last frame: off
+    /// where it was not asked for (or only its view was), where the card cannot run it, while its
+    /// switch is off, and once it has failed. Off, the renderer draws every mesh as it is, at full
+    /// detail however far off: a game with meshes of its own for the distance swaps them in then.
+    pub fn yoctite_drawing(&self) -> Status {
+        self.yoctite_drawing.clone()
     }
 
     /// The switch for Candelite's global illumination, if it lights the frame (see
@@ -663,6 +691,7 @@ impl Plugin for GraphicsEffects {
                 });
                 let mut pass = yoctite::YoctitePass::new(TypeId::of::<Self>(), mode, taken_over);
                 pass.follow_yoctite_switch(self.yoctite_switch.clone());
+                pass.report_drawing(self.yoctite_drawing.clone());
                 if candelite && self.candelite_light {
                     pass.show_candelite_light();
                 } else if candelite && self.candelite_view {

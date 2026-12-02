@@ -503,6 +503,8 @@ pub struct YoctitePass {
     yoctite_on: bool,
     candelite_switch: Option<crate::Switch>,
     candelite_on: bool,
+    /// Where the game is told whether this draws the scene (see [`Self::report_drawing`]).
+    drawing: Option<crate::Status>,
     /// The sun's baked maps and the box they cover, if Candelite's light is baked too (see
     /// [`Self::bake_candelite_light`]).
     baked_light: Option<(crate::raytraced_shadows::SharedSunBake, [f32; 3], [f32; 3])>,
@@ -530,6 +532,7 @@ impl YoctitePass {
             yoctite_on: true,
             candelite_switch: None,
             candelite_on: true,
+            drawing: None,
             baked_light: None,
         }
     }
@@ -537,6 +540,18 @@ impl YoctitePass {
     /// Lets the game switch Yoctite off, and on again, while it runs.
     pub fn follow_yoctite_switch(&mut self, switch: crate::Switch) {
         self.yoctite_switch = Some(switch);
+    }
+
+    /// Tells the game, through `status`, each frame whether this draws the scene in place of the
+    /// renderer: in [`Mode::Render`], switched on, and not failed.
+    pub fn report_drawing(&mut self, status: crate::Status) {
+        self.drawing = Some(status);
+    }
+
+    fn tell_drawing(&self, drawing: bool) {
+        if let Some(status) = &self.drawing {
+            status.set(drawing);
+        }
     }
 
     /// Lets the game switch Candelite off, and on again, while it runs.
@@ -1414,12 +1429,15 @@ impl YoctitePass {
 impl SceneRenderPass for YoctitePass {
     fn on_gbuffer_render(&mut self, mut ctx: GBufferPassContext) -> Result<RenderPassStatistics, FrameworkError> {
         if self.failed || self.mode != Mode::Render {
+            self.tell_drawing(false);
             return Ok(Default::default());
         }
         let Some(server) = ctx.server.as_any().downcast_ref::<WgpuGraphicsServer>() else {
+            self.tell_drawing(false);
             return Ok(Default::default());
         };
         self.follow_switches();
+        self.tell_drawing(self.yoctite_on);
         if !self.yoctite_on {
             return Ok(Default::default());
         }
@@ -1460,6 +1478,7 @@ impl SceneRenderPass for YoctitePass {
             Err(err) => {
                 Log::err(format!("Yoctite failed, leaving the meshes to the renderer: {err:?}"));
                 self.failed = true;
+                self.tell_drawing(false);
                 if let Some(taken_over) = &self.taken_over {
                     taken_over.borrow_mut().clear();
                 }
