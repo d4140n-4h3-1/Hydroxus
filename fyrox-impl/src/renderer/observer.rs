@@ -31,7 +31,9 @@ use crate::{
     graphics::gpu_texture::CubeMapFace,
     renderer::utils::CubeMapFaceDescriptor,
     scene::{
-        camera::{Camera, ColorGradingLut, Exposure, PerspectiveProjection, Projection},
+        camera::{
+            Camera, ColorGradingLut, Exposure, PerspectiveProjection, Projection, ToneMapping,
+        },
         collider::BitMask,
         node::Node,
         probe::ReflectionProbe,
@@ -140,6 +142,7 @@ impl ObserversCollection {
                             color_grading_lut: None,
                             color_grading_enabled: false,
                             exposure: Default::default(),
+                            tone_mapping: Default::default(),
                             viewport: Rect::new(0, 0, resolution as i32, resolution as i32),
                             frustum: Frustum::from_view_projection_matrix(view_projection_matrix)
                                 .unwrap_or_default(),
@@ -192,6 +195,8 @@ pub struct Observer {
     /// Exposure settings that will be applied to scene's HDR image to convert it to the final
     /// low dynamic range image that will be shown on a display.
     pub exposure: Exposure,
+    /// How the exposed image is mapped to the display. See [`ToneMapping`] docs for more info.
+    pub tone_mapping: ToneMapping,
     /// Viewport rectangle in screen space. Defines a porting of the screen that needs to be rendered.
     pub viewport: Rect<i32>,
     /// Frustum of the observer, it can be used for frustum culling.
@@ -242,6 +247,7 @@ impl Observer {
             color_grading_lut: camera.color_grading_lut(),
             color_grading_enabled: camera.color_grading_enabled(),
             exposure: camera.exposure(),
+            tone_mapping: camera.tone_mapping(),
             viewport: camera.viewport_pixels(frame_size),
             frustum: camera.frustum(),
             reflection_probe_data: None,

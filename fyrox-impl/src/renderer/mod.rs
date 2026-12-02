@@ -1456,6 +1456,7 @@ impl Renderer {
             viewport: observer.viewport,
             speed: observer.hdr_adaptation_speed * dt,
             exposure: observer.exposure,
+            tone_mapping: observer.tone_mapping,
             color_grading_lut: observer.color_grading_lut.as_ref(),
             use_color_grading: observer.color_grading_enabled,
             texture_cache: &mut self.texture_cache,

@@ -287,6 +287,35 @@ impl Default for Projection {
     }
 }
 
+/// How the frame's light, once exposed, is brought into what a display can show.
+#[derive(
+    Visit,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    Debug,
+    Default,
+    Reflect,
+    AsRefStr,
+    EnumString,
+    VariantNames,
+    Serialize,
+    Deserialize,
+)]
+#[reflect(type_uuid = "6b0f7c1e-2d4a-4f5b-9a63-0c8e1d7a5b42")]
+pub enum ToneMapping {
+    /// The ACES filmic curve (Narkowicz's fit) on the luminance alone, keeping each colour's
+    /// hue and saturation however bright it is. The default.
+    #[default]
+    Aces,
+    /// Troy Sobotka's AgX, as Blender's "AgX" view transform: each channel, in a gamut inset
+    /// toward white, through a log curve and a sigmoid, so bright colours run to white as film
+    /// does rather than clipping to their primaries. A colour grading table, if any, applies
+    /// after it as after ACES.
+    AgX,
+}
+
 /// Exposure is a parameter that describes how many light should be collected for one
 /// frame. The higher the value, the more brighter the final frame will be and vice versa.
 #[derive(
@@ -373,6 +402,10 @@ pub struct Camera {
 
     #[reflect(setter = "set_exposure")]
     exposure: InheritableVariable<Exposure>,
+
+    #[reflect(setter = "set_tone_mapping")]
+    #[visit(optional)]
+    tone_mapping: InheritableVariable<ToneMapping>,
 
     #[reflect(setter = "set_color_grading_lut")]
     color_grading_lut: InheritableVariable<Option<ColorGradingLut>>,
@@ -750,6 +783,16 @@ impl Camera {
         *self.exposure
     }
 
+    /// Sets how the exposed frame is mapped to the display. See [`ToneMapping`].
+    pub fn set_tone_mapping(&mut self, tone_mapping: ToneMapping) -> ToneMapping {
+        self.tone_mapping.set_value_and_mark_modified(tone_mapping)
+    }
+
+    /// Returns how the exposed frame is mapped to the display.
+    pub fn tone_mapping(&self) -> ToneMapping {
+        *self.tone_mapping
+    }
+
     /// Sets a new render target of the camera. If set, the camera will render to the specified
     /// render target and will not appear in the final frame. Typical usage is something like this:
     ///
@@ -1036,6 +1079,7 @@ pub struct CameraBuilder {
     enabled: bool,
     environment: Option<TextureResource>,
     exposure: Exposure,
+    tone_mapping: ToneMapping,
     color_grading_lut: Option<ColorGradingLut>,
     color_grading_enabled: bool,
     projection: Projection,
@@ -1055,6 +1099,7 @@ impl CameraBuilder {
             viewport: Rect::new(0.0, 0.0, 1.0, 1.0),
             environment: None,
             exposure: Default::default(),
+            tone_mapping: Default::default(),
             color_grading_lut: None,
             color_grading_enabled: false,
             projection: Projection::default(),
@@ -1117,6 +1162,12 @@ impl CameraBuilder {
         self
     }
 
+    /// Sets how the exposed frame is mapped to the display. See [`ToneMapping`].
+    pub fn with_tone_mapping(mut self, tone_mapping: ToneMapping) -> Self {
+        self.tone_mapping = tone_mapping;
+        self
+    }
+
     /// Sets desired projection mode.
     pub fn with_projection(mut self, projection: Projection) -> Self {
         self.projection = projection;
@@ -1148,6 +1199,7 @@ impl CameraBuilder {
             projection_matrix: Matrix4::identity(),
             environment: self.environment.into(),
             exposure: self.exposure.into(),
+            tone_mapping: self.tone_mapping.into(),
             color_grading_lut: self.color_grading_lut.into(),
             color_grading_enabled: self.color_grading_enabled.into(),
             hdr_adaptation_speed: self.hdr_adaptation_speed.into(),

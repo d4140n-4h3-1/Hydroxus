@@ -44,7 +44,7 @@ use crate::{
         resources::RendererResources,
         LuminanceCalculationMethod, QualitySettings, RenderPassStatistics,
     },
-    scene::camera::{ColorGradingLut, Exposure},
+    scene::camera::{ColorGradingLut, Exposure, ToneMapping},
 };
 
 mod adaptation;
@@ -100,6 +100,7 @@ pub struct HdrRendererArgs<'a> {
     pub viewport: Rect<i32>,
     pub speed: f32,
     pub exposure: Exposure,
+    pub tone_mapping: ToneMapping,
     pub color_grading_lut: Option<&'a ColorGradingLut>,
     pub use_color_grading: bool,
     pub texture_cache: &'a mut TextureCache,
@@ -317,6 +318,7 @@ impl HighDynamicRangeRenderer {
             ldr_framebuffer,
             viewport,
             exposure,
+            tone_mapping,
             color_grading_lut,
             use_color_grading,
             texture_cache,
@@ -354,6 +356,7 @@ impl HighDynamicRangeRenderer {
         };
 
         let color_grading_enabled = use_color_grading && color_grading_lut.is_some();
+        let use_agx = tone_mapping == ToneMapping::AgX;
         let properties = PropertyGroup::from([
             property("worldViewProjection", &frame_matrix),
             property("useColorGrading", &color_grading_enabled),
@@ -361,6 +364,7 @@ impl HighDynamicRangeRenderer {
             property("maxLuminance", &max_luminance),
             property("autoExposure", &is_auto),
             property("fixedExposure", &fixed_exposure),
+            property("useAgx", &use_agx),
         ]);
         let material = RenderMaterial::from([
             binding(

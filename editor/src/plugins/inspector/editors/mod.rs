@@ -104,7 +104,7 @@ use crate::{
             base::{Base, LevelOfDetail, LodGroup, Property, PropertyValue, ScriptRecord},
             camera::{
                 Camera, ColorGradingLut, Exposure, OrthographicProjection, PerspectiveProjection,
-                Projection,
+                Projection, ToneMapping,
             },
             collider::{
                 BallShape, BitMask, CapsuleShape, Collider, ColliderShape, ConeShape,
@@ -501,6 +501,7 @@ pub fn make_property_editors_container(
     container.register_inheritable_enum::<PropertyValue, _>();
     container.register_inheritable_enum::<RigidBodyType, _>();
     container.register_inheritable_enum::<Exposure, _>();
+    container.register_inheritable_enum::<ToneMapping, _>();
     container.register_inheritable_enum::<FrustumSplitOptions, _>();
     container.register_inheritable_enum::<MaterialSearchOptions, _>();
     container.register_inheritable_enum::<DistanceModel, _>();
