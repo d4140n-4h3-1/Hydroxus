@@ -34,6 +34,7 @@
 #![allow(clippy::mutable_key_type)]
 #![allow(mismatched_lifetime_syntaxes)]
 
+pub mod console;
 pub mod engine;
 pub mod material;
 pub mod plugin;
