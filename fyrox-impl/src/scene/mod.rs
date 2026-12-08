@@ -311,6 +311,12 @@ pub struct Scene {
     /// to false for menu's scene and when you need to open a menu - set it to true and
     /// set `enabled` flag to false for level's scene.
     pub enabled: InheritableVariable<bool>,
+
+    /// Whether the scene is paused: still drawn, but not updated - no physics, animations,
+    /// particles or node lifetimes, and its sounds paused - until it is resumed. Not saved with
+    /// the scene. See [`Self::set_paused`].
+    #[reflect(hidden)]
+    paused: bool,
 }
 
 impl Reflect for &'static mut Scene {
@@ -331,6 +337,7 @@ impl Default for Scene {
             drawing_context: Default::default(),
             performance_statistics: Default::default(),
             enabled: true.into(),
+            paused: false,
             sky_box: Some(SkyBoxKind::built_in_skybox().clone()).into(),
         }
     }
@@ -516,8 +523,22 @@ impl Scene {
             drawing_context: Default::default(),
             performance_statistics: Default::default(),
             enabled: true.into(),
+            paused: false,
             sky_box: Some(SkyBoxKind::built_in_skybox().clone()).into(),
         }
+    }
+
+    /// Pauses the scene, or resumes it: paused, it is still drawn as it stands, but nothing in it
+    /// moves - physics, animations, particles and node lifetimes stop, and its sounds are paused
+    /// where they are. A game pauses its scene while a menu or the [developer console](crate::console)
+    /// is open. Unlike `enabled`, the scene stays on screen.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Whether the scene is paused. See [`Self::set_paused`].
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     /// Sets new skybox. Could be None if no skybox needed.
@@ -565,7 +586,10 @@ impl Scene {
     /// Performs single update tick with given delta time from last frame. Internally
     /// it updates physics, animations, and each graph node. In most cases there is
     /// no need to call it directly, engine automatically updates all available scenes.
-    pub fn update(&mut self, frame_size: Vector2<f32>, dt: f32, switches: GraphUpdateSwitches) {
+    /// A paused scene is updated as [`GraphUpdateSwitches::paused`] would have it, whatever
+    /// switches are passed.
+    pub fn update(&mut self, frame_size: Vector2<f32>, dt: f32, mut switches: GraphUpdateSwitches) {
+        switches.paused |= self.paused;
         self.graph.update(frame_size, dt, switches);
         self.performance_statistics.graph = self.graph.performance_statistics.clone();
     }
@@ -600,6 +624,7 @@ impl Scene {
                 drawing_context: self.drawing_context.clone(),
                 performance_statistics: Default::default(),
                 enabled: self.enabled.clone(),
+                paused: self.paused,
                 sky_box: self.sky_box.clone(),
             },
             old_new_map,

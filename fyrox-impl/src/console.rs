@@ -16,6 +16,10 @@
 //! `help` and `clear` are the console's own. Lines typed, answers and errors are each their own
 //! colour.
 //!
+//! The game should stand still while the console is open: pause its scene with
+//! [`Scene::set_paused`](crate::scene::Scene::set_paused) when [`ConsoleInput::Toggled`] comes
+//! back (or each frame from [`Console::is_open`]), and leave its own clocks alone meanwhile.
+//!
 //! ```no_run
 //! # use fyrox_impl::{console::{Console, ConsoleCommand, ConsoleInput}, gui::UserInterface};
 //! # fn example(ui: &mut UserInterface, event: &fyrox_impl::event::WindowEvent) {
